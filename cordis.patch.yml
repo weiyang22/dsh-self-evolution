@@ -1,0 +1,6 @@
+# Insert dsh-self-evolution into a DeepSeek Harness profile.
+# See docs/cookbook/adding-a-package.md and docs/capability-seams.md for the
+# cordis.patch.yml contract.
+- insert:
+    - id: self-evolution
+      name: dsh-self-evolution

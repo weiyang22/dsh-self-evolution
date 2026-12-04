@@ -1,0 +1,359 @@
+# Changelog
+
+本项目的所有重要变更记录在此文件中。
+
+## 0.4.4 (2026-11-27) · v0.4.3 深度 review 的回归修复
+
+对 v0.4.1–v0.4.3 三轮修复引入的新代码做专项审计，发现并修复一个
+**会造成真实数据丢失的 P0** 和三个 P1/P2：
+
+### P0 · 防篡改校验误杀全部存量 skill（含迁移）
+
+- **问题**：v0.4.3 的加载时 contentHash 复验按"记录当前完整状态"重建
+  payload，但旧代码的 skill 变更路径（`updateSkillEvalStatus` /
+  `updateSkillUtility` / `recordSkillFollow` / `retireSkill` /
+  `reopenSkillEval`）**从不重算哈希**——存量记录的哈希停留在 putSkill
+  时代。实测本机真实库：21 个 skill 全部被判"篡改"跳过，重启后 skill
+  记忆清零（facts 不受影响，532 条全部正常——facts 写入后不可变）。
+- **修复（双管齐下）**：
+  1. **变更即重算**：新增 `touchSkill()`（sqlite 侧为 `updateSkillRow`
+     内联同逻辑），所有 skill 变更路径统一经它落盘，contentHash 覆盖
+     当前完整状态（含 evalStatus/evaluatedAt/utility/followMisses）。
+  2. **存量自愈迁移**：加载时依次尝试 4 种 payload 形态（当前 / 旧-
+     evalStatus 按存储值 / 旧-写入时 pending-eval / 最老-无 evalStatus
+     键），命中旧形态 → 接受并重写为新哈希（一次性迁移，之后走严格
+     校验）；全部不匹配才判篡改。实测本机 21 个存量 skill：19 个命中
+     pending-eval 形态、2 个命中无 evalStatus 形态、0 个真篡改；
+     迁移后二次加载零告警。
+- **回归测试**：`v043-audit.test.ts` 新增"变更后跨重启存活"与"旧形态
+  迁移"两个用例。
+
+### P1 · compactAudit 删除未合并的损坏文件
+
+- **问题**：合并循环里解析失败的旧 audit 文件被跳过，但结尾的删除循环
+  按**全量 legacy 清单**删除——不可读文件被丢弃且从未进入归档，违反
+  "只追加审计链"承诺。
+- **修复**：只删除**成功合并**的文件；解析失败的原样保留，留待人工检查。
+
+### P2 · dedup 极性正则误报
+
+- **问题**：「要不要加缓存」中的「不要」被 NEGATION_RE 判为否定标记，
+  疑问句被误当否定结论，可能触发错误的 polarityConflict 自动取代。
+- **修复**：负向后行断言 `(?<!要)不要` 排除「要不要」。
+
+### P2 · 被取代事实的 BM25 统计残留
+
+- **问题**：`addFact` 的 visibleFacts 过滤把被取代事实移出 `facts` 数组，
+  但其 tokenFreq/docLen/postings 未清理——文档长度继续计入 avgLen，
+  长度归一化随 supersede 次数漂移，倒排里留幽灵条目。
+- **修复**：过滤后同步清理不可见事实的全部索引统计。
+
+### 审计确认无问题的项（记录在案）
+
+- `putCapped` 容量淘汰：插入序淘汰最旧，活跃会话持续 set 刷新不会被误汰。
+- staleness 记忆化的删除文件路径：stat 抛错落入外层 catch → missing，正确。
+- `matchGlob` v0.4.3 语义：16 个用例实测通过；`*.dsl` 匹配 `.dsl` 属
+  deny 侧过度保护（安全方向），保留。
+- 自动 supersedes 路径：目标 id 来自 dedup.existing（必在 existingFacts
+  中），无需二次校验；显式 supersedes_fact_id 的验证在 dedup 之前完成，
+  顺序正确。
+
+## 0.4.3 (2026-11-27) · 检视意见第三批：审计维护 + 修正闭环 + 防篡改 + 保护加固
+
+### 审计（audit）
+
+- **按天 jsonl 追加**：新事件写入 `audit/YYYY-MM-DD.jsonl`（单行一次
+  append），替代一事件一文件（本机已 767 个且只增不减，listAudit 全目录读）。
+- **启动合并**：`compactAudit()` 把旧布局（`ev_*.jsonl`）追加进月度归档
+  `archive-YYYY-MM.jsonl` 后删除原文件；追加先于删除，崩溃窗口只可能产生
+  eventId 双份（listAudit 按 eventId 去重），不丢事件。
+- **保留期**：新增 `auditRetentionDays` 配置（默认 **0 = 永久保留**，维持
+  "只追加审计链"承诺；合规/磁盘约束下显式开启）。SQLite 后端同接口
+  （`DELETE ... WHERE occurred_at < cutoff`）。
+- `listAudit` 双布局读取 + 去重；SQLite `listAudit` 的 LIMIT 下推 SQL。
+
+### 修正闭环（dedup 极性检测）
+
+- 词面高度相似但**否定标记相反**的结论对（如「必须附完整调用链证据」vs
+  「不需要有…」，相似度 0.815——正好落在 0.85 判重阈值之下）旧实现直接
+  放行 → 矛盾共存且都注入。现在极性冲突走独立门槛（相似度 ≥ 0.7），
+  **不拒绝、自动带 `supersedes` 入库**，旧事实退出召回/注入（可恢复，
+  仍在 store 与审计链）。已知局限：工具名级矛盾（pnpm vs npm）检测不到，
+  属语义软规则范畴。
+
+### 防篡改
+
+- 文件后端加载时**重算 contentHash**（按写入时同构 payload 重建），
+  不匹配 → 跳过并大声警告。旧实现哈希只写不验，手改
+  `.dsh/evolution/facts/*.json` 可注入任意"记忆"。
+
+### 保护路径加固（self_modify deny 列表）
+
+- **任意深度匹配**（gitignore 语义）：含 `/` 且不以 `/` 开头的模式不再
+  根锚定——旧实现 `docs/**` 盖不住 `pkg/docs/x.md`；前导 `/` = 显式根锚定。
+- **大小写不敏感**：macOS/Win 文件系统不区分大小写，`Package.json` 与
+  `package.json` 是同一个文件；Linux 上宁可过保护。
+- 新增默认保护项：`.git/**`、`.github/**`、`.gitlab/**`、`.env*`、
+  `pnpm-lock.yaml`、`package-lock.json`、`yarn.lock`。
+
+### 其他
+
+- 会话级 Map（注入窗口/节流/反思器等 8 个）加 **256 容量上限**（插入序
+  淘汰最旧），长驻宿主慢泄漏收口。
+- `evolution_search.limit` 夹到 1–50（旧实现无上限，`limit: 10000` 会把
+  全语料倒进上下文；MCP 侧本就 1–20）。
+- `/evolution show <mod_id>` 现在真的能显示修改提案（help 文本一直承诺
+  但处理器从未实现）。
+
+## 0.4.2 (2026-11-27) · 检视意见第二批：性能收尾 + DSH 0.2.2-rc.5 对齐
+
+### 性能
+
+- **BM25 倒排候选集**（`recall.ts`）：维护 `term → docIds` postings，search 只对
+  「至少命中一个查询词」的候选文档打分（未命中文档得分恒 0，本就被过滤）；
+  idf 与文档长度归一化分母提升到每词/每文档一次（旧实现每文档×词重算
+  `Math.log`）；打分与 matchedTerms 改用唯一查询词（长 CJK 种子里重复词占
+  95%+，重复计权本就是查询构造伪影）。实测每轮 `buildMemorySection`：
+  **524 条 238ms → 1.2ms（198×）**，3200 条约 55s → 4.7ms。
+- **SQLite LIMIT 下推 + 语句缓存**（`sqlite-store.ts`）：`selectPayloads`
+  把 `LIMIT` 推进 SQL（旧实现全表取回 + 全量 `JSON.parse` 后 JS slice）；
+  新增 `idx_facts_created` / `idx_skills_created` 单列索引（无 experiment
+  过滤的全量查询不再退化成临时 B-tree 排序）；预编译语句按 SQL 文本缓存。
+  实测 `listFacts(limit=200)` @4000 行：约 10.5ms → **0.31ms（34×）**。
+- **dedup token 记忆化**（`dedup.ts`）：按 contentHash 缓存已分词集合
+  （facts 写入后不可变），`evolution_record` 每次写入不再重分词全语料
+  （3200 条 ≈ 21ms/次 → 命中缓存近 0）。
+- **惰性 transcript**（`reflector.ts` / `index.ts`）：`transcript` 接受
+  thunk，只在反思真正触发的轮次构建（旧实现每轮构建完整字符串，9/10 轮
+  被丢弃）。
+- **avgLen 增量维护**：写入/移除单文档时用运行长度和更新平均文档长度，
+  不再 O(N) 重算。
+- **向量按写落盘**：写入补嵌后即 persist（内部串行 + 原子写），旧实现
+  只在 boot 落盘——会话内新增向量重启后全部重嵌（API 成本）。
+
+### DSH 0.2.2-rc.5 对齐（devDependencies 0.1.2-rc.1 → 0.2.2-rc.5，cordis 4.1.0）
+
+本机 harness 已是 0.2.2-rc.5，旧 devDeps 让 `pnpm check` 验证的是两年前
+的 API 表面。升级暴露并修复三处真实漂移：
+
+- `subagents.start(provider, spec)` → **`startActivation(spec)`**（
+  `reflector.ts`；spec.provider 携带 backend，delivery: "caller"，返回
+  `{ result, dispose }` 语义不变）。0.2.2 移除了 per-call `toolFilter`
+  （限制下沉到 provider descriptor 层），反思子代理的工具约束退回
+  prompt 级。
+- `SessionTelemetryCoordinator(ctx, backend, "live")` → 选项对象
+  `{ capture: "live" }`（`telemetry-backend.ts`）。
+- `ToolRuntime` 的 `mode` 配置项已移除（z.never）——smoke 测试不再传。
+
+### 修复
+
+- `Recall.index()` 现在只为可见文档建 token 索引（旧实现把被过滤的
+  墓碑/被取代事实也建了 tokenFreq，白占内存）。
+
+## 0.4.1 (2026-11-26) · dsv4.1 检视意见修复
+
+### P0 · 性能与正确性
+
+- **BM25 `df` 预计算**（`recall.ts`）：`df` 原先在 `bm25()` 内对每篇文档 ×
+  每个查询词做全语料扫描，单次 `search` 为 O(查询词数 × N²)。现在每个唯一
+  词只算一次，实测 524 条（本机真实规模）每轮注入 238ms → 8ms（约 30×），
+  1600 条 2.68s → 24ms（约 110×）。打分语义不变。
+- **召回索引不再被静默截断**：`store.listFacts/listSkills` 的 `limit` 改为
+  **必填**（编译器强制每个调用点声明意图）。此前 reflector 的
+  `reindexRecall` 用默认 200/100 截断——本机 524 条事实在第 10 轮反思后
+  62% 召不回，直到重启。同步修复 `evolution_promote`、MCP 桥（5 处）、
+  `/evolution list|review`（4 处）的同类漏点。
+- **证据哈希锚定行区间**（新增 `evidence-hash.ts`）：此前 sha256 只覆盖整
+  份文件，`startLine/endLine` 不参与哈希——无关编辑误标 STALE（假阳性），
+  任意行区间都可断言文件内容（假阴性）。现在声明值命中「整文件」（旧记录
+  兼容）或「行区间」任一口径即通过；staleness 按区间判定，引用行未变的
+  编辑不再误伤。
+- **过期快照周期刷新**：此前只在启动时重建，会话中途编辑被引用文件后，
+  只要 agent 不调 `evolution_search`，注入里永远没有 `[STALE]` 标注。
+  现在 turn/end 以 30s 节流刷新，配合 `(path, mtimeMs, size)` 记忆化，
+  未变文件只花 stat 代价。
+- **promote 证据复验 + 磁盘通道准入**：promote 产物（会作为策略注入、
+  重启后成为 user skill）的 evidenceRefs 现在当场重验；SKILL.md 只在 G2
+  翻 **verified** 后落盘（旧实现在 pending-eval 就写，DSH 重启会把从未
+  通过评测的 skill 当 user skill 复活，G2 准入被绕过）；启动 reconcile
+  同时清理 tombstoned 与 pending-eval 残留。
+- **gating 默认关闭 self_modify 工具**：`enableSelfModify=false`（默认）时
+  不再注册 `evolution_self_modify`——guard 恒 deny，工具 schema 每轮白占
+  约 225 token。
+
+### P1 · 有效性
+
+- **promote 真聚类**：只查数量改为要求 subject 词面 Jaccard ≥ 0.5（与
+  promoter 聚类阈值一致）；错误消息报告缺失/跨 experiment 的 fact id；
+  同一簇重复晋升幂等返回已有 skill（旧实现生成第二条记录、共享同一
+  SKILL.md 路径，墓碑一个会删掉另一个的文件）。
+- **修正路径**：`evolution_record` 新增 `supersedes_fact_id`——被取代的旧
+  事实从召回/注入隐藏，dedup 放行。此前 stale 事实唯一出口是人类专属的
+  `/evolution forget`。
+- **forget 真正生效**：墓碑副本与被取代事实不再进 BM25 索引（旧实现照常
+  注入，等于把错误结论复制一份继续用）；审计链仍保留原文。
+- **可用性**：evidence gate 一次收集全部失败 ref（旧实现遇首个即抛，agent
+  要多轮往返）；行区间校验先于哈希（坏区间不被哈希不匹配掩盖）；错误消息
+  直接给出实际整文件与区间两个哈希；`./` 前缀与 `src//x.ts` 归一化放行
+  （此前被判"路径穿越"）；`lineCount` 修正 off-by-one（换行结尾的文件
+  多算一行，幻影行曾被判有效）；guidance 补 `[STALE: …]` 语义说明。
+
+### 文档
+
+- README：证据保鲜 / Skill 提升 / 数据边界（补 `~/.dsh/skills`）描述与
+  代码对齐；测试计数更新。
+- `docs/DEPLOY.md`：构建产物路径 `lib/index.js` → `lib/types/index.js`
+  （`outDir` 为 `lib/types`，旧验证步骤必然失败）。
+
+## 0.4.0 (2026-11-26)
+
+### 新增 · 弱 skill / 偏离 skill 自动淘汰
+
+此前 skill 一旦通过晋升评测就终身有效——判分误差、当时有用后来失效、
+或工作区演进导致指导过时的 skill 没有任何退出机制（效用闭环只在配置
+了 `outcomeWatch` 时工作）。v0.4 补齐三条互补的淘汰通路：
+
+- **证据传导（内容偏离）**：skill 的过期状态 = 其源事实中最坏的状态
+  （`skillStalenessStatus`）。源事实被编辑/删除后，skill 注入行尾标注
+  `[STALE: …]` 或按 `staleSkillPolicy` 直接排除（默认 annotate）——
+  把 facts 已有的 staleness 机制传导到 skill 层，skill 不再"看起来和
+  新鲜策略一模一样"。
+- **周期性重评（弱 skill）**：`reevalIntervalDays`（默认 7，0 = 关闭）
+  到期的 verified skill 由 24h 节流的 sweep 重开为 pending-eval（
+  `reopenSkillEval`，写审计），走既有 G2 LLM 判分全链路重新翻转；
+  `reevalMaxPerSweep`（默认 3）限制每轮 LLM 开销。无判分接缝时跳过
+  （检索评分回退是自证循环，对重评不可靠）。`evaluatedAt` 记录翻转
+  时间，旧数据以 createdAt 兜底（升级后首轮逐步全量重评一遍）。
+- **跟随率（弱 skill，零配置）**：每轮注入窗与 agent 输出做词面比对
+  （≥2 内容词 = 遵循），注入后连续 `followRetireMisses`（默认 8，
+  0 = 关闭）个窗口未被遵循 → 淘汰。不依赖 outcomeWatch，纯文本比对。
+  计数持久化在 skill 记录（`followMisses`），值不变不写盘。
+
+三条通路淘汰时走与效用闭环相同的 tombstone 三通道闭环（撤销 runtime
+注册 + 删除 SKILL.md + 清向量）并写审计；重评期间 skill 对注入层
+不可见（pending-eval），直到判分重新翻转。
+
+### 新增配置
+
+| 配置 | 默认值 | 说明 |
+|---|---:|---|
+| `staleSkillPolicy` | `annotate` | 源事实过期 skill 的注入策略：annotate / exclude / keep。 |
+| `reevalIntervalDays` | `7` | verified skill 周期性重评间隔（天），0 = 关闭。 |
+| `reevalMaxPerSweep` | `3` | 每 24h sweep 最多重评的 skill 数。 |
+| `followRetireMisses` | `8` | 连续未遵循窗口数淘汰阈值，0 = 关闭。 |
+
+## 0.3.0 (2026-11-26)
+
+### 效度修复（P0）
+
+- **G2 评测接入 LLM 判分**：原评测用 BM25 检索排名作为 skill 分数，测的是
+  「能否被检索到」而非「是否有用」——措辞匹配但内容空洞的 skill 能通过，
+  且探针任务（query 取自 skill 自己的源事实）是自证循环。现新增
+  `g2-llm-judge.ts`：有 subagent 接缝时，LLM 阅读 skill 内容对任务的真实
+  效用（0-1），与「最相关替代 skill」的分数对比；判分不可用（无接缝 /
+  subagent 失败）自动回退原检索评分。判定入口 `decideVerdict` 不变。
+
+### 新增
+
+- **事实去重**：`evolution_record` 写入前与同 experiment 的高相似事实做
+  Jaccard 比对（默认阈值 0.85），拒绝重复入库并指向已有事实——避免重复
+  结论稀释 BM25 IDF、浪费注入预算。
+- **效用闭环接线**：`ingestWorkspaceOutcomes` 此前已实现但从未接入运行时
+  （死代码）。现于 turn/end 触发（60s/会话节流），outcome 记功给本会话
+  实际注入过的 skill，EWMA 更新后自动淘汰低效用 skill（tombstone + 三通
+  道清理）。新增 `outcomeWatch` / `outcomeAlpha` / `outcomeRetireThreshold` /
+  `outcomeMinSamples` / `outcomeMaxScanFiles` 配置。
+- **细粒度归因**：outcome 记功不再「会话注入全量」，而是按 skill 内容词
+  是否出现在 agent 输出中（`selectCreditedSkills`，非虚词 token 比对）——
+  剔除明确无关的 skill，EWMA 不再被搭便车项稀释。
+- **混合召回（可选）**：新增 `embedder.ts`（OpenAI 兼容客户端，原生
+  fetch）+ `vector-index.ts`（向量持久化 + 余弦检索）。配置 embeddings
+  端点后，BM25 词面候选与向量语义候选按权重融合排序；未配置时纯 BM25
+  （零网络依赖不变）。向量在 turn/end 后台预计算，规避注入层同步约束。
+- **SQLite 存储后端（可选）**：`storageBackend: "sqlite"` 切换到
+  `sqlite-store.ts`（Node 22 内置 `node:sqlite`，零 native 依赖）——事务
+  写入 + 单文件存储，适合大记忆库。默认 file 后端不变；惰性加载 node:sqlite
+  （file 用户不触发 ExperimentalWarning）。
+
+### 性能
+
+- **索引增量更新**：`Recall` 新增 `addFact` / `removeFact` / `addSkill` /
+  `removeSkill`（O(单文档)），写入后不再全量重建（O(全语料) 文件 I/O +
+  分词）；`StalenessIndex.markFresh` 单条登记（写入时证据刚过闸门）。
+- **写入缓存**：`EvolutionStore` 启动时全量加载 facts/skills 进内存，
+  写入同步维护——`listFacts` / `listSkills` 不再每次 readdir + 逐文件读
+  （reindex / staleness 复验的 O(N) I/O 热路径瓶颈）。
+
+### 深度审查修复（review）
+
+三路并行深度审查（判分/去重、运行时接线、存储）发现问题的修复：
+
+- **G2 判分**：子代理 dispose 泄漏与未捕获异常、prompt 模板字符串替换的
+  `$&` 注入、判分无超时（挂起永久阻塞评测队列，现 60s）、分数解析取
+  首个匹配可能命中分母（"0.5 in 10.5"）、失败告警刷屏（warnOnce）。
+- **provider**：无可见替代时 baseline 硬编码 0 偏袒被测 skill → 真实判分
+  空 guidance；probe 吃满 maxTasks 预算饿死文件任务 → 探针/文件任务交错。
+- **运行时接线**：outcome 并发摄取写坏 seen.json（per-stateFile 串行化锁
+  + 随机 tmp + 损坏读取告警）；G2 评测 dispose 无 abort 路径（注册表统一
+  drain，5s 宽限防挂死）；topic-switch 检测用 boost 指纹（跨话题残留）→
+  种子指纹；blend 归一化除 0 破坏不变量；效用归因窗口化（摄取后清窗 +
+  `minOverlapTerms=2`）；摄取失败回滚 60s 节流槽位、cwd 缺失不占槽位。
+- **存储**：向量只在启动落盘（运行期写入崩溃即丢）→ 写入路径补嵌 +
+  `persist` 串行化；补嵌有界并发（4）+ 单文档隔离；retire 同步清向量；
+  损坏向量文件备份 `.corrupt-*` + 告警 + 形状校验；移除 sqlite 从未被
+  任何查询读取的 `eval_status` 投影列与索引（老库残留列不再写入）。
+- **去重**：纯 Jaccard 漏包含关系 → `max(Jaccard, containment)`；tags
+  参与相似度可绕过去重 → 只算 subject+statement；跳过墓碑副本。
+- **outcomes**：提取失败的文件也按内容 sha 记 seen（否则每轮重复读盘
+  重提取；内容变更后自然重处理）。
+
+### 修复
+
+- `inject.ts` 头部注释 `maxContextTokens` 默认值 600 → 实际 1000。
+
+## 0.2.2 (2026-11-24)
+
+### 修复（P0）
+
+- **召回种子鲁棒性**：注入查询不再只取最近一条用户消息。现收集最近最多
+  3 条非琐碎用户消息（附和/推进/纯标点/纯数字选项被过滤）+ 最近一条
+  非琐碎 assistant 陈述；短指令（"继续"）不会让 BM25 退化为按目录名猜测。
+- **证据过期检测**：新增 `staleness.ts`。启动与每次写入后全量复验证据
+  sha256，`evolution_search` 前增量刷新当前工作区；文件已被编辑/删除的
+  事实按 `staleFactPolicy` 标注（默认行尾 `[STALE: …]`）或过滤，不再
+  "看起来和新鲜事实一模一样"。
+- 补齐效用闭环（P2）在 store 层缺失的 `putOutcome` / `retireSkill` /
+  `updateSkillUtility` 三个方法。
+
+### 打包
+
+- 开发依赖全部改为 npm 版本范围（`@deepseek-ai/*` 已发布到 npm），移除
+  本地 `link:` 布局依赖——插件可在任意目录独立安装与构建。
+
+## 0.2.1
+
+### 修复
+
+- G2 评测器三处结构性缺陷：基线死代码（无注入基线两分支同为常数）、
+  被测 skill 不可见（pending-eval/tombstoned 的目标永远召不回，注入版
+  恒为空）、评测任务跨域（全局元问题对域 skill 是噪声）。判定规则收紧
+  为"无回归且至少一对严格改进"。
+- 注入加固：预算逐行裁剪（不再截断半条事实）；token 估算 CJK 感知；
+  relativeFloor 语言无关噪声过滤；条目字符上限 120 → 220。
+- 证据门禁 repair 模式：截断哈希（≥8 hex 前缀）刷新为完整值、endLine
+  越界 clamp；全长哈希不匹配仍硬拒绝。
+
+## 0.2.0
+
+- SKILL.md 落盘通道（`~/.dsh/skills/<name>/SKILL.md`），重启后由
+  skill-filesystem 恢复为用户技能；G2 tombstone 时三通道闭环（撤销
+  runtime 注册 + 删除落盘文件）。
+- skill 提升产出策略模板（情境→动作→依据→反例）。
+- telemetry 复合 file backend：轨迹全量落本地 `traces/`，feedback 可选
+  转发 OTLP 端点（默认关闭）。
+
+## 0.1.0
+
+- 首个可用版本：证据门禁事实记录、BM25 召回（CJK bigram 分词）、系统
+  提示注入、skill 提升、周期反思、只追加审计链、自修改提案审计、
+  `/evolution` 命令、按工作区路径哈希隔离记忆。

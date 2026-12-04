@@ -1,0 +1,125 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:dsh:self-evolution:schemas:v1alpha1",
+  "title": "self-evolution-v1alpha1",
+  "description": "Persisted record formats for dsh-self-evolution.",
+  "oneOf": [
+    { "$ref": "#/definitions/fact" },
+    { "$ref": "#/definitions/skill" },
+    { "$ref": "#/definitions/modification" },
+    { "$ref": "#/definitions/auditEvent" }
+  ],
+  "definitions": {
+    "evidenceRef": {
+      "type": "object",
+      "required": ["path", "startLine", "endLine", "sha256"],
+      "additionalProperties": false,
+      "properties": {
+        "path": { "type": "string", "minLength": 1 },
+        "startLine": { "type": "integer", "minimum": 1 },
+        "endLine": { "type": "integer", "minimum": 1 },
+        "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "symbol": { "type": "string" }
+      }
+    },
+    "contentHash": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" },
+    "hardConstraints": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+    "fact": {
+      "type": "object",
+      "required": ["factId", "experimentId", "subject", "statement", "tags", "schemaVersion", "contentHash", "source", "createdAt", "evidenceRefs", "supersedes", "hardConstraints"],
+      "additionalProperties": false,
+      "properties": {
+        "factId": { "type": "string", "pattern": "^fact_[A-Za-z0-9-]+$" },
+        "experimentId": { "type": "string", "minLength": 1 },
+        "subject": { "type": "string", "minLength": 1 },
+        "statement": { "type": "string", "minLength": 1 },
+        "tags": { "type": "array", "items": { "type": "string" } },
+        "schemaVersion": { "const": "evolution.fact.v1alpha1" },
+        "contentHash": { "$ref": "#/definitions/contentHash" },
+        "source": { "type": "string", "minLength": 1 },
+        "sourceUri": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "evidenceRefs": { "type": "array", "minItems": 1, "items": { "$ref": "#/definitions/evidenceRef" } },
+        "supersedes": { "type": "array", "items": { "type": "string" } },
+        "hardConstraints": { "$ref": "#/definitions/hardConstraints" }
+      }
+    },
+    "skill": {
+      "type": "object",
+      "required": ["skillId", "experimentId", "name", "description", "content", "invocation", "schemaVersion", "contentHash", "source", "sourceFactIds", "createdAt", "evidenceRefs", "hardConstraints"],
+      "additionalProperties": false,
+      "properties": {
+        "skillId": { "type": "string", "pattern": "^skill_[A-Za-z0-9-]+$" },
+        "experimentId": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$" },
+        "description": { "type": "string", "minLength": 1 },
+        "content": { "type": "string", "minLength": 1 },
+        "invocation": {
+          "type": "object",
+          "required": ["modelInvocable", "userInvocable"],
+          "additionalProperties": false,
+          "properties": {
+            "modelInvocable": { "type": "boolean" },
+            "userInvocable": { "type": "boolean" }
+          }
+        },
+        "schemaVersion": { "const": "evolution.skill.v1alpha1" },
+        "contentHash": { "$ref": "#/definitions/contentHash" },
+        "source": { "type": "string", "minLength": 1 },
+        "sourceUri": { "type": "string" },
+        "sourceFactIds": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "evidenceRefs": { "type": "array", "minItems": 1, "items": { "$ref": "#/definitions/evidenceRef" } },
+        "hardConstraints": { "$ref": "#/definitions/hardConstraints" }
+      }
+    },
+    "modification": {
+      "type": "object",
+      "required": ["modificationId", "experimentId", "targetPath", "proposedChange", "status", "schemaVersion", "contentHash", "source", "createdAt", "evidenceRefs", "hardConstraints", "protectedPathCheck"],
+      "additionalProperties": false,
+      "properties": {
+        "modificationId": { "type": "string", "pattern": "^mod_[A-Za-z0-9-]+$" },
+        "experimentId": { "type": "string", "minLength": 1 },
+        "targetPath": { "type": "string", "minLength": 1 },
+        "proposedChange": { "type": "string" },
+        "status": { "enum": ["proposed", "applied", "rejected"] },
+        "schemaVersion": { "const": "evolution.modification.v1alpha1" },
+        "contentHash": { "$ref": "#/definitions/contentHash" },
+        "source": { "type": "string", "minLength": 1 },
+        "sourceUri": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "evidenceRefs": { "type": "array", "items": { "$ref": "#/definitions/evidenceRef" } },
+        "hardConstraints": { "$ref": "#/definitions/hardConstraints" },
+        "protectedPathCheck": {
+          "type": "object",
+          "required": ["allowed", "matchedGlobs"],
+          "additionalProperties": false,
+          "properties": {
+            "allowed": { "type": "boolean" },
+            "matchedGlobs": { "type": "array", "items": { "type": "string" } },
+            "reason": { "type": "string" }
+          }
+        }
+      }
+    },
+    "auditEvent": {
+      "type": "object",
+      "required": ["eventId", "experimentId", "eventType", "aggregateId", "schemaVersion", "contentHash", "occurredAt", "source", "evidenceRefs", "hardConstraints", "payload"],
+      "additionalProperties": false,
+      "properties": {
+        "eventId": { "type": "string", "pattern": "^ev_[A-Za-z0-9-]+$" },
+        "experimentId": { "type": "string", "minLength": 1 },
+        "eventType": { "enum": ["evolution.fact.recorded", "evolution.skill.promoted", "evolution.modification.proposed", "evolution.modification.applied", "evolution.modification.rejected", "evolution.reflect.completed"] },
+        "aggregateId": { "type": "string", "minLength": 1 },
+        "schemaVersion": { "const": "evolution.audit.v1alpha1" },
+        "contentHash": { "$ref": "#/definitions/contentHash" },
+        "occurredAt": { "type": "string", "format": "date-time" },
+        "source": { "type": "string", "minLength": 1 },
+        "sourceUri": { "type": "string" },
+        "evidenceRefs": { "type": "array", "items": { "$ref": "#/definitions/evidenceRef" } },
+        "hardConstraints": { "$ref": "#/definitions/hardConstraints" },
+        "payload": { "type": "object" }
+      }
+    }
+  }
+}
