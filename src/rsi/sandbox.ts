@@ -15,8 +15,12 @@
  * 安全不变量：
  *  1. 沙箱目录由 mkdtemp 创建，路径不可预测；
  *  2. 写入候选文件前后都做 realpath 边界校验（防 symlink 逃逸）；
- *  3. 所有命令有硬超时 + 输出截断；
- *  4. withSandbox 保证清理（正常/异常/取消路径都删除临时目录）。
+ *  3. 敏感路径拒绝列表（.env*、*.pem、*.key、id_rsa*、.git、secrets），
+ *     词法层 + 物理层各查一次（clowder-ai workspace-security 四步模式）；
+ *  4. 选项注入防护：除固定 `node --check` 形式外拒绝 `-` 开头参数
+ *     （clowder-ai catagent-tool-guard 的 buildSafeCommand 模式）；
+ *  5. 所有命令有硬超时 + 输出截断；
+ *  6. withSandbox 保证清理（正常/异常/取消路径都删除临时目录）。
  */
 import { spawn } from "node:child_process";
 import { mkdtemp, realpath, rm, writeFile, mkdir } from "node:fs/promises";
@@ -53,6 +57,31 @@ const COMMAND_ALLOWLIST: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * 敏感路径拒绝列表（借 clowder-ai workspace-security.ts:20-22）：
+ * 候选文件不得落在 .env* / *.pem / *.key / id_rsa* / .git / secrets。
+ * 词法层与物理层（realpath 之后）各查一次——后者防 symlink 指向
+ * root 内的敏感目标。
+ */
+const DENYLIST_PATTERNS: readonly RegExp[] = [
+  /^\.env/i,
+  /\.pem$/i,
+  /\.key$/i,
+  /^id_rsa/i,
+];
+const DENYLIST_DIRS: ReadonlySet<string> = new Set([".git", "secrets"]);
+
+function assertAllowedRelPath(relForward: string): void {
+  const segments = relForward.split("/");
+  if (segments.some((s) => DENYLIST_DIRS.has(s.toLowerCase()))) {
+    throw new Error(`sandbox: sensitive path denied: ${relForward}`);
+  }
+  const base = segments[segments.length - 1] ?? "";
+  if (DENYLIST_PATTERNS.some((re) => re.test(base))) {
+    throw new Error(`sandbox: sensitive path denied: ${relForward}`);
+  }
+}
+
+/**
  * 校验 argv 不含逃逸向量：参数里不允许出现路径穿越、绝对路径以外的话
  * 只允许普通 token。固定白名单命令的参数由调用方（evaluator）给死，
  * 不透传模型输出——模型输出只进文件内容，不进命令行。
@@ -64,6 +93,28 @@ function assertSafeArgv(argv: string[]): void {
     }
     if (/^[A-Za-z]:[\\/]/.test(arg) || arg.startsWith("/")) {
       throw new Error(`sandbox: absolute path in argv: ${arg}`);
+    }
+  }
+}
+
+/**
+ * 选项注入防护（借 clowder-ai catagent-tool-guard.ts:83-94 的
+ * buildSafeCommand）：除固定形式 `node --check <file>` 外，拒绝一切
+ * `-` 开头的参数——防止 `git -c core.hooksPath=…`、`node -e …` 之类
+ * 由模型/候选数据驱动的选项注入。
+ */
+function assertNoOptionInjection(command: string, argv: string[]): void {
+  const fixedNodeCheck =
+    command === "node" && argv.length >= 1 && argv[0] === "--check";
+  if (fixedNodeCheck) return;
+  let afterSeparator = false;
+  for (const arg of argv) {
+    if (arg === "--") {
+      afterSeparator = true;
+      continue;
+    }
+    if (!afterSeparator && arg.startsWith("-")) {
+      throw new Error(`sandbox: option injection in argv: ${arg}`);
     }
   }
 }
@@ -109,6 +160,8 @@ export class SandboxRunner {
     ) {
       throw new Error(`sandbox: unsafe candidate path: ${relPath}`);
     }
+    // 词法层拒绝列表（clowder 四步校验之②）。
+    assertAllowedRelPath(normalized);
     const full = path.join(sandboxDir, ...normalized.split("/"));
     // 深层路径先建目录（mkdtemp 只给了根）。
     await mkdir(path.dirname(full), { recursive: true });
@@ -123,6 +176,10 @@ export class SandboxRunner {
         `sandbox: candidate escaped boundary: ${real} not under ${realRoot}`,
       );
     }
+    // 物理层拒绝列表复查（clowder 四步校验之④）——防 symlink 指向
+    // 沙箱内或边界上的敏感目标。
+    const realRel = path.relative(realRoot, real).replace(/\\/g, "/");
+    if (realRel) assertAllowedRelPath(realRel);
     return full;
   }
 
@@ -147,6 +204,7 @@ export class SandboxRunner {
       };
     }
     assertSafeArgv(args);
+    assertNoOptionInjection(command, args);
     const startedAt = Date.now();
     return await new Promise<SandboxCommandResult>((resolve) => {
       let stdout = "";

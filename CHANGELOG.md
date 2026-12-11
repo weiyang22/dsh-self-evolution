@@ -47,6 +47,11 @@
   `rsiMode: "skill-only"`，且走 store（权威 + 审计）→ runtime 注册 →
   SKILL.md 三通道。
 - 候选代码只在一次性沙箱目录中执行；`code` 类变异永不自动写回工作区。
+- **沙箱硬化（依据 clowder-ai 分析报告）**：敏感路径拒绝列表
+  （`.env*`/`*.pem`/`*.key`/`id_rsa*`/`.git`/`secrets`，词法层+物理层
+  realpath 后各查一次）+ 选项注入防护（除固定 `node --check` 外拒绝
+  `-` 开头参数，堵 `git -c core.hooksPath=…`、`node -e …` 类注入）。
+  对应报告 `reports/clowder-analysis.md` §2.2/§2.3。
 
 ### 修复
 

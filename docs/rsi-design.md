@@ -35,7 +35,7 @@
 |---|---|
 | `types.ts` | `RsiProposal` / `RsiConfig` / `TickResult` 等循环契约。 |
 | `archive.ts` | 变异档案算法：Pareto 支配与前沿、MAP-Elites 式 feature cell（`kind:qualityBucket`）、岛屿分配（FNV-1a 确定性哈希）、token-Jaccard novelty 门禁、父代采样（Pareto 前沿 ×5 + 1/(1+children) 权重）、灵感样本采样、停滞检测（连续 5 个无果 tick）、谱系查询。 |
-| `sandbox.ts` | `SandboxRunner`：一次性临时目录（`dsh-rsi-` 前缀）+ `realpath` 物理路径边界复验（symlink-safe）+ 命令白名单（`node`/`git`）+ argv 路径穿越/绝对路径拒绝 + 最小环境变量。 |
+| `sandbox.ts` | `SandboxRunner`：一次性临时目录（`dsh-rsi-` 前缀）+ `realpath` 物理路径边界复验（symlink-safe）+ 敏感路径拒绝列表（`.env*`、`*.pem`、`*.key`、`id_rsa*`、`.git`、`secrets`；词法层+物理层各查一次）+ 命令白名单（`node`/`git`）+ argv 路径穿越/绝对路径拒绝 + 选项注入防护（除固定 `node --check` 外拒绝 `-` 开头参数）+ 最小环境变量。 |
 | `proposer.ts` | `RsiProposer`：组装「档案现状 + 父代 + 灵感样本 + 硬约束」提示，经子代理产出结构化变异提案（`kind`/`target`/`change`/`rationale`/`expectedEffect`）。 |
 | `evaluator.ts` | `CascadeEvaluator`：L0 静态检查（非空/长度/受保护路径）→ L1 沙箱冒烟（`node --check`）→ L2 基准任务（复用 G2 `EvalTask`，候选/父代双索引对比）→ L3 held-out 回归。任一层失败即短路，cost 轴按到达层级/3 计。 |
 | `loop.ts` | `RSILoop`：tick 状态机（propose → gate → evaluate → archive → apply），运行记录（`evolution.rsi-run.v1alpha1`）、状态持久化、`onApplySkill` 写回回调。 |
@@ -61,8 +61,9 @@
    `rsiMode: "skill-only"`。
 3. **写回三通道一致**：store 记录（权威，带审计）→ runtime 注册 → SKILL.md
    覆盖。任何一层失败不阻断入档。
-4. **沙箱隔离**（借 clowder-ai）：候选代码只在一次性目录里存在，执行命令
-   走白名单，argv 拒绝穿越/绝对路径，`realpath` 复验物理边界。
+4. **沙箱隔离**（借 clowder-ai 四步路径校验 + buildSafeCommand）：候选代码只在
+   一次性目录里存在，执行命令走白名单，argv 拒绝穿越/绝对路径与选项注入，
+   敏感路径词法层+物理层双重拒绝，`realpath` 复验物理边界。
 5. **审计链**：variant 的记录/评估/应用、每 tick 完成全部产生审计事件，
    只追加，可回溯。
 6. **novelty 门禁**：与档案最小 token-Jaccard 距离 < 0.05 的变异拒收，
@@ -87,3 +88,24 @@
 - 单进程内循环；无分布式评估。档案容量默认 200，超限修剪最弱非 applied 变体。
 - `code` 类变异目前只做静态/冒烟评估，不自动写回工作区文件（写回永远需要
   人类显式操作或未来的受控通道）。
+
+## 后续路线（v2.3 候选，源自 clowder-ai 分析报告 8 条机制）
+
+完整分析见 `reports/clowder-analysis.md`（含文件路径+行号+代码摘录）。按
+价值/成本排序的候选移植：
+
+1. **渐进式 FTS 放松 + 锚点快速路径**（报告 §4.3，约 87 行可直移）——
+   召回对中文 fact 的 AND→OR 渐进放松，命中率高且成本低。
+2. **四分支贝叶斯消费先验 + 宪法级免疫**（§4.4）——skill 排序加入消费
+   信号；"用户要求记住的规则"永不因行为信号沉底。
+3. **单写者队列**（§4.2，约 20 行）——store 写入 FIFO 化，哈希校验进队后
+   重算，防并发撕裂。
+4. **注入预算分层丢弃 + 提示注入消毒**（§6）——固定丢弃顺序 + 控制字符/
+   标记伪造消毒三正则，可直接复用。
+5. **写时矛盾检测**（§4.5，建议制不自动执行）——与"只审计"哲学同构。
+6. **摘要压实四重防护**（§4.7）——若未来做上下文压实，照搬水位线/覆盖
+   校验/CAS/抑制栅栏。
+7. **worktree 声明制生命周期**（§4.8）——自动动作只做可恢复移动（隔离），
+   删除永远显式人工 + 事务账本。
+
+沙箱侧已落地的部分：双重 realpath + 拒绝列表 + `--` 分隔符（见上）。

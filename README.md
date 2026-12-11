@@ -190,7 +190,7 @@ src/
     proposer.ts     #   提案子代理装配（档案现状 + 灵感样本 + 硬约束）
     evaluator.ts    #   级联评估（L0 静态 → L1 冒烟 → L2 基准 → L3 回归）
     loop.ts         #   tick 状态机 + 运行记录 + 写回回调
-tests/              # vitest（35 个文件、303 个用例）
+tests/              # vitest（35 个文件、305 个用例）
 schemas/            # 记录格式 JSON Schema（v1alpha1）
 docs/DEPLOY.md      # LLM 可直接执行的部署教程
 docs/DEVELOPMENT.md # 开发指南（含 DSH 文档对照清单）
