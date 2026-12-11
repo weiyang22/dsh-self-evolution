@@ -18,11 +18,14 @@
 import { stableStringify } from "./security.js";
 import type { EvolutionStore } from "./store.js";
 import type { Promoter } from "./promoter.js";
+import type { RSILoop } from "./rsi/loop.js";
 
 export interface CommandDeps {
   store: EvolutionStore;
   promoter: Promoter;
   defaultExperimentId?: string;
+  /** v2.2 RSI 循环。undefined = RSI 未启用（rsi 子命令报错）。 */
+  rsiLoop?: RSILoop;
 }
 
 export interface CommandResult {
@@ -138,9 +141,50 @@ const handlers: Record<string, Handler> = {
         "/evolution list <kind>       — facts | skills | modifications | audit",
         "/evolution review [N]        — suggest promotion clusters",
         "/evolution forget <fact_id>   — tombstone a fact",
+        "/evolution rsi <status|tick|pareto|lineage> — RSI 进化循环",
+        "/evolution archive <variants|runs> [N] — 变异档案 / tick 运行记录",
         "/evolution help               — this message",
       ].join("\n"),
     );
+  },
+
+  // ─── v2.2 RSI ────────────────────────────────────────────────────────
+  async rsi([action, arg]) {
+    const deps = (this as unknown as { deps: CommandDeps }).deps;
+    if (!deps.rsiLoop) {
+      return err("rsi loop is not enabled (set evolution.rsi.enabled: true)");
+    }
+    const a = action ?? "status";
+    if (a === "status") {
+      const state = await deps.store.getRsiState();
+      const runs = await deps.store.listRsiRuns({ limit: 5 });
+      return ok(stableStringify({ state, recentRuns: runs }));
+    }
+    if (a === "tick") {
+      const result = await deps.rsiLoop.tick();
+      return ok(stableStringify(result));
+    }
+    if (a === "pareto") {
+      return ok(stableStringify(await deps.rsiLoop.pareto()));
+    }
+    if (a === "lineage") {
+      if (!arg) return err("usage: /evolution rsi lineage <variant_id>");
+      return ok(stableStringify(await deps.rsiLoop.lineage(arg)));
+    }
+    return err("usage: /evolution rsi <status|tick|pareto|lineage [variant_id]>");
+  },
+
+  async archive([kind, nStr]) {
+    const deps = (this as unknown as { deps: CommandDeps }).deps;
+    const k = kind ?? "variants";
+    const n = Math.max(1, Math.min(parseInt(nStr ?? "20", 10) || 20, 500));
+    if (k === "variants") {
+      return ok(stableStringify(await deps.store.listVariants({ limit: n })));
+    }
+    if (k === "runs") {
+      return ok(stableStringify(await deps.store.listRsiRuns({ limit: n })));
+    }
+    return err("usage: /evolution archive <variants|runs> [N]");
   },
 };
 
@@ -164,5 +208,7 @@ export const commandHelpText = [
   "/evolution list <kind>       — facts | skills | modifications | audit",
   "/evolution review [N]        — suggest promotion clusters",
   "/evolution forget <fact_id>   — tombstone a fact",
+  "/evolution rsi <status|tick|pareto|lineage> — RSI 进化循环",
+  "/evolution archive <variants|runs> [N] — 变异档案 / tick 运行记录",
   "/evolution help               — this message",
 ].join("\n");

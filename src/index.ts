@@ -64,6 +64,7 @@ import {
   interleaveTasks,
   loadEvalTasksIfExists,
   scopedEvalTasksPath,
+  type EvalTask,
 } from "./g2-provider.js";
 import { judgeSkillUsefulness } from "./g2-llm-judge.js";
 import { ingestWorkspaceOutcomes, selectCreditedSkills } from "./outcomes.js";
@@ -73,6 +74,9 @@ import { SqliteStore } from "./sqlite-store.js";
 import { selectDueForReeval, type EvalResult } from "./g2-eval.js";
 import { registerTools } from "./tools.js";
 import { DOMAIN_VERSION } from "./types.js";
+import { RSILoop } from "./rsi/loop.js";
+import { CascadeEvaluator } from "./rsi/evaluator.js";
+import { SandboxRunner } from "./rsi/sandbox.js";
 
 export const name = "self-evolution";
 
@@ -238,6 +242,25 @@ const Config = z.object({
   embeddingModel: z.string().default("text-embedding-3-small"),
   /** 向量分数在混合排序中的权重（0-1）。默认 0.3。 */
   embeddingWeight: z.number().min(0).max(1).default(0.3),
+  // ─── v2.2 RSI（recursive self-improvement）─────────────────────────
+  /** RSI 进化循环总开关。默认 false（显式 opt-in 的重操作）。 */
+  rsiEnabled: z.boolean().default(false),
+  /**
+   * RSI 模式：observe（默认，变异只入档不写回）| skill-only（通过
+   * 评测的 skill 变体写回在线 skill 注册与 SKILL.md）。
+   */
+  rsiMode: z.string().default("observe"),
+  /** 每 tick 最多提案数。默认 2。 */
+  rsiProposalsPerTick: z.number().min(1).max(8).default(2),
+  /** 变异档案容量上限（超限修剪最弱非 applied 变体）。默认 200。 */
+  rsiMaxVariants: z.number().min(10).default(200),
+  /**
+   * novelty 门禁：候选与档案最小 token-Jaccard 距离低于该值 → 拒收
+   * （防重复变异刷档案）。默认 0.05。
+   */
+  rsiNoveltyThreshold: z.number().min(0).max(1).default(0.05),
+  /** RSI 提案子代理 provider。默认 spawn。 */
+  rsiProvider: z.string().default("spawn"),
 });
 
 /**
@@ -281,6 +304,12 @@ export interface SelfEvolutionConfig {
   embeddingApiKey: string;
   embeddingModel: string;
   embeddingWeight: number;
+  rsiEnabled: boolean;
+  rsiMode: string;
+  rsiProposalsPerTick: number;
+  rsiMaxVariants: number;
+  rsiNoveltyThreshold: number;
+  rsiProvider: string;
 }
 /** Model guidance that keeps evolution features behind natural-language use. */
 export const EVOLUTION_USAGE_GUIDANCE = [
@@ -517,6 +546,103 @@ export function apply(
     },
   });
 
+  // ─── v2.2 RSI 进化循环（默认关闭）──────────────────────────────────
+  // 架构出处：变异档案 + 多目标保留借 OpenEvolve（MAP-Elites/Pareto/
+  // 级联评估）；「失败也是数据」与沙箱隔离借 clowder-ai；记忆复用本
+  // 插件既有 Recall 索引。默认 observe 模式——只入档不写回，写回必须
+  // 显式 rsiMode: "skill-only"。
+  const rsiSandbox = new SandboxRunner();
+  let rsiLoop: RSILoop | undefined;
+  if (config.rsiEnabled) {
+    // L2/L3 任务集懒加载：apply() 必须保持同步（DSH 插件约定），先以
+    // 空数组占位、后台填充——evaluator 在 evaluate() 时才读同一引用。
+    const rsiTasks: EvalTask[] = [];
+    void loadEvalTasksIfExists(defaultEvalTasksPath(config.storageRoot))
+      .then((tasks) => {
+        rsiTasks.push(...tasks);
+      })
+      .catch((err: unknown) => {
+        // eslint-disable-next-line no-console
+        console.warn(
+          `[self-evolution] rsi task load failed: ${(err as Error).message}`,
+        );
+      });
+    const skillsSeam = ctx.get("skills") as
+      | {
+          register(registration: {
+            name: string;
+            description: string;
+            content: string;
+            invocation?: { modelInvocable: boolean; userInvocable: boolean };
+          }): () => void;
+        }
+      | undefined;
+    rsiLoop = new RSILoop({
+      store,
+      recall,
+      sandbox: rsiSandbox,
+      evaluator: new CascadeEvaluator({
+        buildIndex: (overrides) => {
+          const r = new Recall();
+          r.index(
+            [],
+            overrides.map((o, i) => ({
+              skillId: `rsi-eval-${i}`,
+              name: o.name,
+              description: "",
+              content: o.content,
+              contentHash: "",
+              createdAt: new Date(0).toISOString(),
+              updatedAt: new Date(0).toISOString(),
+              schemaVersion: "evolution.skill.v1alpha1",
+            })) as unknown as import("./types.js").EvolutionSkill[],
+          );
+          return r;
+        },
+        sandbox: rsiSandbox,
+        tasks: rsiTasks,
+        heldoutTasks: rsiTasks,
+      }),
+      config: {
+        mode: config.rsiMode === "skill-only" ? "skill-only" : "observe",
+        maxVariants: config.rsiMaxVariants,
+        islands: 3,
+        proposalsPerTick: config.rsiProposalsPerTick,
+        requireImprovement: true,
+        noveltyThreshold: config.rsiNoveltyThreshold,
+        provider: config.rsiProvider,
+      },
+      onApplySkill: async (name) => {
+        // skill-only 写回通道：store 记录是权威（loop 已
+        // updateSkillContent），这里刷新 runtime 注册 + 覆盖 SKILL.md。
+        const all = await store.listSkills({ limit: 0 });
+        const skill = all.find((s) => s.name === name);
+        if (!skill) return false;
+        let applied = false;
+        if (skillsSeam) {
+          try {
+            skillsSeam.register({
+              name: skill.name,
+              description: skill.description,
+              content: skill.content,
+              invocation: { modelInvocable: true, userInvocable: false },
+            });
+            applied = true;
+          } catch {
+            // 宿主侧拒绝（如重名）不阻断——store 已记 applied。
+          }
+        }
+        try {
+          await writeSkillMarkdown(skillsRoot, skill.name, skill.content);
+          applied = true;
+        } catch {
+          // 落盘失败不阻断。
+        }
+        return applied;
+      },
+    });
+  }
+
   // ─── tools ─────────────────────────────────────────────────────────
   const tools = ctx.get("tools") as { register: (d: unknown) => () => void };
   registerTools(
@@ -542,6 +668,8 @@ export function apply(
       // v2.1 S3 · G2 异步评测入队。
       enqueueG2Eval: (skillId, agent) =>
         enqueueG2Eval(ctx, store, recall, skillRegistry, skillsRoot, skillId, config, agent, vectorIndex),
+      // v2.2 RSI：未启用时不注册（省每轮工具 schema token）。
+      ...(rsiLoop ? { rsiLoop, sandbox: rsiSandbox } : {}),
     },
   );
 
@@ -552,7 +680,7 @@ export function apply(
   ctx.commands.register({
     name: "evolution",
     description: commandHelpText,
-    input: { hint: "show|list|review|forget|help" },
+    input: { hint: "show|list|review|forget|rsi|archive|help" },
     handler: async (invocation: CommandInvocation) => {
       const result = await dispatchCommand(
         {
@@ -561,6 +689,7 @@ export function apply(
           defaultExperimentId: invocation.agent
             ? workspaceExperimentId(invocation.agent)
             : config.defaultExperimentId,
+          ...(rsiLoop ? { rsiLoop } : {}),
         } satisfies CommandDeps,
         invocation.rawInput,
       );

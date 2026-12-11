@@ -26,6 +26,8 @@ import type { VectorIndex } from "./vector-index.js";
 import type { StalenessIndex } from "./staleness.js";
 import type { SelfModifyGate } from "./selfmodify.js";
 import type { SkillRegistry } from "./skill-registry.js";
+import type { RSILoop } from "./rsi/loop.js";
+import type { SandboxRunner } from "./rsi/sandbox.js";
 import { stableStringify } from "./security.js";
 import { runtimeSkillName } from "./promoter.js";
 import type { SkillDraft } from "./promoter.js";
@@ -158,6 +160,13 @@ export interface ToolDeps {
    * 重启免重算/重嵌。undefined = 不持久化（仅 boot 时落盘的旧行为）。
    */
   vectorsDir?: string;
+  /**
+   * v2.2 RSI 进化循环。undefined = RSI 未启用（不注册 rsi 工具，
+   * 省每轮 token —— 与 enableSelfModify 同一取舍）。
+   */
+  rsiLoop?: RSILoop;
+  /** v2.2 RSI 沙箱执行器。undefined = 不注册 sandbox 工具。 */
+  sandbox?: SandboxRunner;
 }
 
 /** The subset of the host skill registry the plugin consumes. */
@@ -815,6 +824,227 @@ export function registerTools(
             };
           },
           isConcurrencySafe: () => true,
+        }),
+      ),
+    );
+  }
+
+  // ─── v2.2 RSI ────────────────────────────────────────────────────────
+  if (deps.rsiLoop) {
+    const loop = deps.rsiLoop;
+    disposers.push(
+      tools.register(
+        defineTool({
+          name: "evolution_rsi_tick",
+          description:
+            "Run one RSI (recursive self-improvement) tick: propose candidate mutations of skills/prompts, evaluate them in the cascade evaluator, archive accepted/rejected variants with their eval reports, and apply skill mutations back to the live skill registry (skill-only mode). Fails safe: errors are recorded in the run record, never thrown unless the store itself is broken.",
+          parameters: {},
+          output: {
+            schema: {
+              type: "object",
+              additionalProperties: false,
+              properties: {
+                run_id: { type: "string", required: true },
+                tick_index: { type: "integer", required: true },
+                proposals: { type: "integer", required: true },
+                accepted: { type: "integer", required: true },
+                applied: { type: "array" },
+                rejected: { type: "integer", required: true },
+                errors: { type: "array" },
+                stagnated: { type: "boolean", required: true },
+              },
+            },
+            render: (_args, value: unknown) => {
+              const r = value as {
+                run_id: string;
+                tick_index: number;
+                proposals: number;
+                accepted: number;
+                applied: string[];
+                rejected: number;
+                errors: string[];
+                stagnated: boolean;
+              };
+              const lines = [
+                `RSI tick #${r.tick_index} — run ${r.run_id}`,
+                `proposals=${r.proposals} accepted=${r.accepted} rejected=${r.rejected} applied=${r.applied.length}`,
+                r.stagnated
+                  ? "WARNING: evolution has stagnated (5 consecutive fruitless ticks)"
+                  : "",
+                r.errors.length ? `errors:\n  - ${r.errors.join("\n  - ")}` : "",
+              ].filter(Boolean);
+              return [{ type: "text", text: lines.join("\n") }];
+            },
+          },
+          async execute() {
+            const result = await loop.tick();
+            return {
+              run_id: result.run.runId,
+              tick_index: result.run.tickIndex,
+              proposals: result.run.proposals,
+              accepted: result.run.accepted,
+              applied: result.run.applied,
+              rejected: result.run.rejected,
+              errors: result.run.errors,
+              stagnated: result.stagnated,
+            };
+          },
+          isConcurrencySafe: () => false,
+        }),
+      ),
+    );
+
+    disposers.push(
+      tools.register(
+        defineTool({
+          name: "evolution_archive_query",
+          description:
+            "Query the variant archive of the RSI loop: the Pareto front of accepted variants (quality/novelty/cost), the lineage chain of one variant (child → parent), or all archived variants. Read-only.",
+          parameters: {
+            query: {
+              type: "string",
+              required: true,
+              description: "One of: pareto | lineage | all",
+            },
+            variant_id: {
+              type: "string",
+              description: "Required for query=lineage: the child variant id.",
+            },
+            limit: {
+              type: "integer",
+              description: "Max rows for query=all (default 50, max 500).",
+            },
+          },
+          output: {
+            schema: {
+              type: "object",
+              additionalProperties: false,
+              properties: {
+                result: {
+                  type: "string",
+                  required: true,
+                  description: "JSON payload of the query result.",
+                },
+              },
+            },
+            render: (_args, value: unknown) => [
+              { type: "text", text: (value as { result: string }).result },
+            ],
+          },
+          async execute(args) {
+            const q = String(args["query"] ?? "pareto");
+            let payload: unknown;
+            if (q === "pareto") {
+              payload = { front: await loop.pareto() };
+            } else if (q === "lineage") {
+              const vid = args["variant_id"] as string | undefined;
+              if (!vid) throw new Error("query=lineage requires variant_id");
+              payload = { chain: await loop.lineage(vid) };
+            } else if (q === "all") {
+              const n = Math.min(
+                Math.max(parseInt(String(args["limit"] ?? "50"), 10) || 50, 1),
+                500,
+              );
+              payload = {
+                variants: await deps.store.listVariants({ limit: n }),
+              };
+            } else {
+              throw new Error(`unknown query: ${q} (use pareto|lineage|all)`);
+            }
+            return { result: stableStringify(payload) };
+          },
+          isConcurrencySafe: () => true,
+        }),
+      ),
+    );
+  }
+
+  if (deps.sandbox) {
+    const sandbox = deps.sandbox;
+    disposers.push(
+      tools.register(
+        defineTool({
+          name: "evolution_sandbox_test",
+          description:
+            "Run a whitelisted command (node --check, tsc --noEmit, node script.js) inside an isolated RSI sandbox directory. Candidate code/skill artifacts are materialized there first; the sandbox is always torn down afterwards. Use it to syntax-check or smoke-test a proposed change before recording it as a variant.",
+          parameters: {
+            command: {
+              type: "string",
+              required: true,
+              description: "Executable base name, e.g. node or tsc (whitelisted).",
+            },
+            args: {
+              type: "array",
+              items: { type: "string" },
+              description:
+                "Argument list. Path arguments must be relative (no .. or absolute paths).",
+            },
+            files: {
+              type: "array",
+              items: {
+                type: "object",
+                additionalProperties: false,
+                properties: {
+                  path: {
+                    type: "string",
+                    required: true,
+                    description: "Sandbox-relative path, e.g. candidate.js.",
+                  },
+                  content: { type: "string", required: true },
+                },
+              },
+              description:
+                "Optional candidate files to materialize in the sandbox before the command runs.",
+            },
+          },
+          output: {
+            schema: {
+              type: "object",
+              additionalProperties: false,
+              properties: {
+                exit_code: { type: "integer", required: true },
+                stdout: { type: "string", required: true },
+                stderr: { type: "string", required: true },
+                duration_ms: { type: "integer", required: true },
+              },
+            },
+            render: (_args, value: unknown) => {
+              const r = value as {
+                exit_code: number;
+                stdout: string;
+                stderr: string;
+                duration_ms: number;
+              };
+              return [
+                {
+                  type: "text",
+                  text: `exit=${r.exit_code} (${r.duration_ms}ms)\nstdout:\n${r.stdout}\nstderr:\n${r.stderr}`,
+                },
+              ];
+            },
+          },
+          async execute(args) {
+            const command = String(args["command"] ?? "");
+            const argv = (args["args"] ?? []).map(String);
+            const files = (args["files"] ?? []) as Array<{
+              path: string;
+              content: string;
+            }>;
+            if (!command) throw new Error("command is required");
+            const r = await sandbox.withSandbox(async (dir) => {
+              for (const f of files) {
+                await sandbox.writeCandidate(dir, f.path, f.content);
+              }
+              return sandbox.runCommand(dir, command, argv);
+            });
+            return {
+              exit_code: r.exitCode ?? -1,
+              stdout: r.stdout,
+              stderr: r.stderr,
+              duration_ms: r.durationMs,
+            };
+          },
+          isConcurrencySafe: () => false,
         }),
       ),
     );

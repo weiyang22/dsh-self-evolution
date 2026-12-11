@@ -2,6 +2,57 @@
 
 本项目的所有重要变更记录在此文件中。
 
+## 2.2.0 (2026-12-12) · RSI 进化循环
+
+从「蒸馏器」到「RSI 系统」：在既有证据驱动记忆 + skill 晋升 + G2 评测之上，
+增加受控的**变异-评估-归档循环**。设计文档见 `docs/rsi-design.md`。
+
+### 新增
+
+- **`src/rsi/` 模块**（6 个文件，约 1500 行）：
+  - `types.ts` — `RsiProposal` / `RsiConfig` / `TickResult` 循环契约。
+  - `archive.ts` — 变异档案算法：Pareto 支配/前沿、MAP-Elites feature grid
+    （`kind:qualityBucket`）、FNV-1a 确定性岛屿分配、token-Jaccard novelty
+    门禁（默认 0.05）、父代采样（前沿 ×5 + 1/(1+children)）、灵感样本采样、
+    停滞检测（连续 5 个无果 tick）、谱系查询（环防护）。
+  - `sandbox.ts` — `SandboxRunner`：一次性临时目录 + `realpath` 物理边界
+    复验（symlink-safe）+ 命令白名单（`node`/`git`）+ argv 穿越/绝对路径
+    拒绝 + 最小环境变量。
+  - `proposer.ts` — `RsiProposer`：档案现状 + 父代 + 灵感样本 + 硬约束
+    （`DEFAULT_HARD_CONSTRAINTS`）装配提示，子代理产出结构化变异提案。
+  - `evaluator.ts` — `CascadeEvaluator`：L0 静态 → L1 沙箱冒烟
+    （`node --check`）→ L2 基准任务（复用 G2 `EvalTask`，候选/父代双索引
+    对比）→ L3 held-out 回归；短路式，cost = 到达层级/3。
+  - `loop.ts` — `RSILoop` tick 状态机：propose → gate → evaluate →
+    archive → apply；运行记录 `evolution.rsi-run.v1alpha1`；错误入档
+    （失败即数据）。
+- **变异档案存储**（`EvolutionStore` 扩展）：`variants/` 目录 +
+  `putVariant` / `getVariant` / `listVariants` / `updateVariantStatus` /
+  `deleteVariant`；`updateSkillContent`；RSI 状态 `rsi/state.json` 与运行
+  记录 `rsi/runs/`；variant 全量字段 contentHash（篡改可检测）。
+- **3 个新模型工具**（`rsiEnabled: true` 时注册）：
+  `evolution_rsi_tick` / `evolution_archive_query` / `evolution_sandbox_test`。
+- **2 个新 `/evolution` 子命令**：`rsi status|tick|pareto|lineage`、
+  `archive variants|runs`。
+- **6 个新配置项**：`rsiEnabled`（默认 false）、`rsiMode`（observe /
+  skill-only）、`rsiProposalsPerTick`、`rsiMaxVariants`、
+  `rsiNoveltyThreshold`、`rsiProvider`。
+- **测试**：`tests/rsi-archive.test.ts`（22 用例）、`tests/rsi-sandbox.test.ts`
+  （7 用例）、`tests/rsi-loop.test.ts`（10 用例）。全套 35 文件 / 303 用例
+  全过。
+
+### 安全
+
+- RSI 默认关闭、默认 observe 模式（变异只入档不写回）；写回需显式
+  `rsiMode: "skill-only"`，且走 store（权威 + 审计）→ runtime 注册 →
+  SKILL.md 三通道。
+- 候选代码只在一次性沙箱目录中执行；`code` 类变异永不自动写回工作区。
+
+### 修复
+
+- `tests/mcp-server.test.ts`：默认存储根断言由 POSIX `startsWith("/")`
+  改为 `path.isAbsolute`（Windows 兼容）。
+
 ## 0.4.4 (2026-11-27) · v0.4.3 深度 review 的回归修复
 
 对 v0.4.1–v0.4.3 三轮修复引入的新代码做专项审计，发现并修复一个

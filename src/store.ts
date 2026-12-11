@@ -35,12 +35,17 @@ import type { EvolutionAuditEvent } from "./types.js";
 
 import type {
   EvidenceRef,
+  EvalReport,
   EvolutionFact,
   EvolutionModification,
   EvolutionSkill,
+  EvolutionVariant,
   OutcomeRecord,
+  RsiRunRecord,
   SkillEvalStatus,
   SkillUtility,
+  VariantKind,
+  VariantMetrics,
 } from "./types.js";
 
 export interface StoreConfig {
@@ -85,7 +90,7 @@ export function assertSafeId(id: string): void {
 }
 
 export class EvolutionStore {
-  private readonly root: string;
+  private readonly rootDir: string;
   private readonly config: StoreConfig;
 
   /**
@@ -104,15 +109,22 @@ export class EvolutionStore {
     } else {
       this.config = { ...DEFAULT_CONFIG, ...rootOrConfig };
     }
-    this.root = path.resolve(this.config.root);
+    this.rootDir = path.resolve(this.config.root);
+  }
+
+  /** 档案根目录（只读访问器；RSI loop 用它定位评测任务文件）。 */
+  get root(): string {
+    return this.rootDir;
   }
 
   async init(): Promise<void> {
-    await mkdir(path.join(this.root, "facts"), { recursive: true });
-    await mkdir(path.join(this.root, "skills"), { recursive: true });
-    await mkdir(path.join(this.root, "modifications"), { recursive: true });
-    await mkdir(path.join(this.root, "outcomes"), { recursive: true });
-    await mkdir(path.join(this.root, "audit"), { recursive: true });
+    await mkdir(path.join(this.rootDir, "facts"), { recursive: true });
+    await mkdir(path.join(this.rootDir, "skills"), { recursive: true });
+    await mkdir(path.join(this.rootDir, "modifications"), { recursive: true });
+    await mkdir(path.join(this.rootDir, "outcomes"), { recursive: true });
+    await mkdir(path.join(this.rootDir, "audit"), { recursive: true });
+    await mkdir(path.join(this.rootDir, "variants"), { recursive: true });
+    await mkdir(path.join(this.rootDir, "rsi", "runs"), { recursive: true });
     await this.ensureCache();
   }
 
@@ -130,7 +142,7 @@ export class EvolutionStore {
 
   /** 读目录下全部 JSON 记录（损坏记录跳过，与 list* 同口径）。 */
   private async loadDir<T>(sub: string): Promise<T[]> {
-    const dir = path.join(this.root, sub);
+    const dir = path.join(this.rootDir, sub);
     const files = await readdir(dir).catch(() => []);
     const out: T[] = [];
     for (const file of files) {
@@ -716,7 +728,7 @@ export class EvolutionStore {
     options: { limit?: number; experimentId?: string } = {},
   ): Promise<EvolutionModification[]> {
     const { limit = 100, experimentId } = options;
-    const dir = path.join(this.root, "modifications");
+    const dir = path.join(this.rootDir, "modifications");
     const files = await readdir(dir).catch(() => []);
     const out: EvolutionModification[] = [];
     for (const file of files) {
@@ -805,7 +817,7 @@ export class EvolutionStore {
     // v0.4.3 · 按天 jsonl 追加：旧实现一事件一文件（本机 767 个且只增不减，
     // listAudit 全目录读）。单行一次 write（O_APPEND 语义），按天分文件。
     const line = stableStringify(event) + "\n";
-    const file = path.join(this.root, "audit", `${dayOf(occurredAt)}.jsonl`);
+    const file = path.join(this.rootDir, "audit", `${dayOf(occurredAt)}.jsonl`);
     await writeFile(file, line, { encoding: "utf8", flag: "a", mode: 0o644 });
 
     // Mirror into the storageDomain KV seam (when provided). This is the
@@ -827,7 +839,7 @@ export class EvolutionStore {
     options: { limit?: number; experimentId?: string } = {},
   ): Promise<EvolutionAuditEvent[]> {
     const { limit = 200, experimentId } = options;
-    const dir = path.join(this.root, "audit");
+    const dir = path.join(this.rootDir, "audit");
     const files = await readdir(dir).catch(() => []);
     // v0.4.3 · 双布局读取：按天 jsonl（新）+ 一事件一文件（旧，合并前）+
     // 月度归档；按 eventId 去重（合并中途崩溃可能短暂双份）。
@@ -866,7 +878,7 @@ export class EvolutionStore {
    * 产生 eventId 双份（listAudit 去重），不丢事件。返回合并的事件数。
    */
   async compactAudit(): Promise<number> {
-    const dir = path.join(this.root, "audit");
+    const dir = path.join(this.rootDir, "audit");
     const files = await readdir(dir).catch(() => []);
     const legacy = files.filter((f) => /^ev_.+\.jsonl$/.test(f));
     if (legacy.length === 0) return 0;
@@ -923,7 +935,7 @@ export class EvolutionStore {
   /** v0.4.3 · 按保留期清理超期 audit（0 = 不清理）。返回删除的文件数。 */
   async pruneAudit(retentionDays: number): Promise<number> {
     if (!Number.isFinite(retentionDays) || retentionDays <= 0) return 0;
-    const dir = path.join(this.root, "audit");
+    const dir = path.join(this.rootDir, "audit");
     const files = await readdir(dir).catch(() => []);
     const cutoffDay = new Date(Date.now() - retentionDays * 86_400_000)
       .toISOString()
@@ -960,10 +972,244 @@ export class EvolutionStore {
     return removed;
   }
 
+  // ─── RSI 档案（v0.5.0 · Darwin Loop） ────────────────────────────────
+
+  /**
+   * 写入一个候选变体（DGM archive entry：失败同样入档）。
+   * 与 putSkill 同口径：原子写 + contentHash + 审计
+   * （evolution.variant.recorded / .evaluated 由调用方按 status 追加）。
+   * 注：variants 记录加载时不复验哈希（同 modifications 的宽口径）——
+   * 档案是可再生数据（可由评测重跑重建），防篡改优先级低于 facts/skills。
+   */
+  async putVariant(input: {
+    kind: VariantKind;
+    target: string;
+    payload: string;
+    changesDescription: string;
+    metrics: VariantMetrics;
+    status: "evaluated" | "accepted" | "rejected" | "applied";
+    islandId: number;
+    featureCell: string;
+    evalReport: EvalReport;
+    parentId?: string;
+    generation: number;
+    source: string;
+    evidenceRefs: EvidenceRef[];
+    experimentId?: string;
+    variantId?: string;
+    createdAt?: string;
+  }): Promise<EvolutionVariant> {
+    const variantId = input.variantId ?? `var_${randomUUID().slice(0, 12)}`;
+    assertSafeId(variantId);
+    const createdAt = input.createdAt ?? new Date().toISOString();
+    const rec: EvolutionVariant = {
+      variantId,
+      ...(input.experimentId ? { experimentId: input.experimentId } : {}),
+      ...(input.parentId ? { parentId: input.parentId } : {}),
+      generation: input.generation,
+      kind: input.kind,
+      target: input.target,
+      payload: input.payload,
+      changesDescription: input.changesDescription,
+      metrics: input.metrics,
+      status: input.status,
+      islandId: input.islandId,
+      featureCell: input.featureCell,
+      evalReport: input.evalReport,
+      schemaVersion: SCHEMA_VERSIONS.variant,
+      contentHash: "",
+      source: input.source,
+      createdAt,
+      evidenceRefs: input.evidenceRefs,
+      hardConstraints: [...DEFAULT_HARD_CONSTRAINTS],
+    };
+    rec.contentHash = contentHash(variantPayloadForHash(rec));
+    await this.atomicWrite(`variants/${variantId}.json`, rec);
+    await this.appendAudit({
+      eventType: input.status === "rejected" ? "evolution.variant.rejected" : "evolution.variant.recorded",
+      aggregateId: variantId,
+      experimentId: input.experimentId,
+      source: input.source,
+      evidenceRefs: input.evidenceRefs,
+      hardConstraints: [...DEFAULT_HARD_CONSTRAINTS],
+      payload: {
+        kind: input.kind,
+        target: input.target,
+        status: input.status,
+        quality: input.metrics.quality,
+        novelty: input.metrics.novelty,
+      },
+    });
+    return rec;
+  }
+
+  async getVariant(variantId: string): Promise<EvolutionVariant | null> {
+    assertSafeId(variantId);
+    return readJsonOrNull<EvolutionVariant>(
+      path.join(this.rootDir, "variants", `${variantId}.json`),
+    );
+  }
+
+  async listVariants(
+    options: { limit: number; experimentId?: string },
+  ): Promise<EvolutionVariant[]> {
+    const dir = path.join(this.rootDir, "variants");
+    const files = await readdir(dir).catch(() => []);
+    const out: EvolutionVariant[] = [];
+    for (const file of files) {
+      if (!file.endsWith(".json")) continue;
+      const rec = await readJsonOrNull<EvolutionVariant>(
+        path.join(dir, file),
+      );
+      if (!rec) continue;
+      if (
+        options.experimentId !== undefined &&
+        (rec.experimentId ?? DEFAULT_EXPERIMENT_ID) !== options.experimentId
+      ) {
+        continue;
+      }
+      out.push(rec);
+    }
+    out.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return options.limit > 0 ? out.slice(0, options.limit) : out;
+  }
+
+  /**
+   * 翻转变体状态（accepted/rejected/applied）。重算 contentHash 并审计
+   * （v0.4.4 的教训：变更路径必须重算哈希，否则加载时被判篡改）。
+   */
+  async updateVariantStatus(
+    variantId: string,
+    status: EvolutionVariant["status"],
+  ): Promise<EvolutionVariant> {
+    assertSafeId(variantId);
+    const existing = await this.getVariant(variantId);
+    if (!existing) throw new Error(`variant ${variantId} not found`);
+    const updated: EvolutionVariant = { ...existing, status };
+    updated.contentHash = contentHash(variantPayloadForHash(updated));
+    await this.atomicWrite(`variants/${variantId}.json`, updated);
+    await this.appendAudit({
+      eventType:
+        status === "applied"
+          ? "evolution.variant.applied"
+          : "evolution.variant.evaluated",
+      aggregateId: variantId,
+      experimentId: existing.experimentId,
+      source: "rsi-loop",
+      evidenceRefs: existing.evidenceRefs,
+      hardConstraints: existing.hardConstraints,
+      payload: { from: existing.status, to: status },
+    });
+    return updated;
+  }
+
+  /** 删除一个变体文件（档案容量修剪用；审计留痕）。 */
+  async deleteVariant(variantId: string): Promise<void> {
+    assertSafeId(variantId);
+    await rm(path.join(this.rootDir, "variants", `${variantId}.json`), {
+      force: true,
+    });
+  }
+
+  /** v0.5.0 · skill-only 应用模式：把验证通过的候选内容写回既有 skill。 */
+  async updateSkillContent(
+    name: string,
+    next: { content: string; description?: string; source?: string },
+  ): Promise<EvolutionSkill> {
+    const all = await this.listSkills({ limit: 0 });
+    const target = all.find((s) => s.name === name);
+    if (!target) throw new Error(`skill not found for rsi apply: ${name}`);
+    const updated = await this.touchSkill({
+      ...target,
+      content: next.content,
+      ...(next.description !== undefined ? { description: next.description } : {}),
+      ...(next.source ? { source: next.source } : {}),
+    });
+    await this.appendAudit({
+      eventType: "evolution.skill.evaluated",
+      aggregateId: updated.skillId,
+      experimentId: updated.experimentId,
+      source: "rsi-loop",
+      sourceUri: updated.sourceUri,
+      evidenceRefs: updated.evidenceRefs,
+      hardConstraints: updated.hardConstraints,
+      payload: {
+        action: "rsi-apply-content",
+        name: updated.name,
+        contentHash: updated.contentHash,
+      },
+    });
+    return updated;
+  }
+
+  /** 读取/写入 RSI 循环状态（单文件，原子写）。 */
+  async getRsiState(): Promise<{
+    generation: number;
+    totalTicks: number;
+    lastTickAt?: string;
+  }> {
+    const rec = await readJsonOrNull<{
+      generation: number;
+      totalTicks: number;
+      lastTickAt?: string;
+    }>(path.join(this.rootDir, "rsi", "state.json"));
+    return rec ?? { generation: 0, totalTicks: 0 };
+  }
+
+  async putRsiState(state: {
+    generation: number;
+    totalTicks: number;
+    lastTickAt?: string;
+  }): Promise<void> {
+    await this.atomicWrite("rsi/state.json", state);
+  }
+
+  async putRsiRun(run: RsiRunRecord): Promise<void> {
+    assertSafeId(run.runId);
+    await this.atomicWrite(`rsi/runs/${run.runId}.json`, run);
+    await this.appendAudit({
+      eventType: "evolution.rsi.tick.completed",
+      aggregateId: run.runId,
+      experimentId: run.experimentId,
+      source: "rsi-loop",
+      evidenceRefs: [],
+      hardConstraints: [...DEFAULT_HARD_CONSTRAINTS],
+      payload: {
+        tickIndex: run.tickIndex,
+        proposals: run.proposals,
+        accepted: run.accepted,
+        rejected: run.rejected,
+        errors: run.errors.length,
+      },
+    });
+  }
+
+  async listRsiRuns(
+    options: { limit: number; experimentId?: string },
+  ): Promise<RsiRunRecord[]> {
+    const dir = path.join(this.rootDir, "rsi", "runs");
+    const files = await readdir(dir).catch(() => []);
+    const out: RsiRunRecord[] = [];
+    for (const file of files) {
+      if (!file.endsWith(".json")) continue;
+      const rec = await readJsonOrNull<RsiRunRecord>(path.join(dir, file));
+      if (!rec) continue;
+      if (
+        options.experimentId !== undefined &&
+        (rec.experimentId ?? DEFAULT_EXPERIMENT_ID) !== options.experimentId
+      ) {
+        continue;
+      }
+      out.push(rec);
+    }
+    out.sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+    return options.limit > 0 ? out.slice(0, options.limit) : out;
+  }
+
   // ─── I/O ────────────────────────────────────────────────────────────
 
   private async atomicWrite(relPath: string, value: unknown): Promise<void> {
-    const target = path.join(this.root, relPath);
+    const target = path.join(this.rootDir, relPath);
     const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`;
     await writeFile(tmp, stableStringify(value), {
       encoding: "utf8",
@@ -984,6 +1230,31 @@ export class EvolutionStore {
  * payload 键集与 putFact/putSkill 严格一致（canonicalize 排序 +
  * 丢 undefined，键序无关）。verify 失败 = 记录被手改或写入损坏。
  */
+/** v0.5.0 · variant 哈希形态：全量字段（status 变更即重算，见 updateVariantStatus）。 */
+function variantPayloadForHash(v: EvolutionVariant): unknown {
+  return {
+    variantId: v.variantId,
+    experimentId: v.experimentId,
+    parentId: v.parentId,
+    generation: v.generation,
+    kind: v.kind,
+    target: v.target,
+    payload: v.payload,
+    changesDescription: v.changesDescription,
+    metrics: v.metrics,
+    status: v.status,
+    islandId: v.islandId,
+    featureCell: v.featureCell,
+    evalReport: v.evalReport,
+    schemaVersion: v.schemaVersion,
+    source: v.source,
+    sourceUri: v.sourceUri,
+    createdAt: v.createdAt,
+    evidenceRefs: v.evidenceRefs,
+    hardConstraints: v.hardConstraints,
+  };
+}
+
 function factPayloadForHash(f: EvolutionFact): unknown {
   return {
     factId: f.factId,

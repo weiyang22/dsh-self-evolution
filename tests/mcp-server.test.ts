@@ -3,12 +3,13 @@
  * storage root; no real process spawn).
  */
 import { describe, expect, it } from "vitest";
+import path from "node:path";
 import { defaultEvolutionStorageRoot } from "../src/mcp-server.js";
 
 describe("mcp-server helpers", () => {
   it("default storage root under HOME/.dsh/self-evolution", () => {
     const root = defaultEvolutionStorageRoot();
     expect(root).toContain(".dsh/self-evolution");
-    expect(root.startsWith("/")).toBe(true);
+    expect(path.isAbsolute(root)).toBe(true);
   });
 });

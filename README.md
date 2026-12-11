@@ -31,6 +31,12 @@ skill、修改提案和审计事件持久化到本地，并在后续对话中按
   判分（判分误差/后来失效的 skill 不会靠一次晋升评测混一辈子）；③跟随率
   （注入后连续 N 窗未被 agent 输出体现 → 淘汰，零配置）。淘汰统一走
   tombstone 三通道闭环 + 审计，可回溯。
+- **RSI 进化循环（v2.2，默认关闭）**：变异-评估-归档的受控闭环——子代理对
+  skill/prompt/代码提出变异，级联评估（L0 静态 → L1 沙箱冒烟 → L2 基准 →
+  L3 回归）判定，**成功与失败都连同评测报告入档**（Pareto 前沿 + MAP-Elites
+  feature grid + 岛屿分配保留多样性）；`skill-only` 模式下通过评测的 skill
+  变体写回在线注册与 SKILL.md。沙箱隔离（realpath 边界复验 + 命令白名单）。
+  详见 **[docs/rsi-design.md](./docs/rsi-design.md)**。
 - **可选 SQLite 后端**：`storageBackend: "sqlite"` 切换到 node:sqlite
   （零 native 依赖），事务写入 + 单文件存储，适合大记忆库。
 - **G2 LLM 判分**：skill 评测用 LLM 阅读 skill 内容对任务的真实效用（而非
@@ -123,20 +129,33 @@ dsh plugin --profile <profile名> add "$(pwd)"
 | `embeddingApiKey` | `""` | Bearer token（本地服务可留空）。 |
 | `embeddingModel` | `text-embedding-3-small` | embedding 模型名。 |
 | `embeddingWeight` | `0.3` | 向量分数在混合排序中的权重（0-1）。 |
+| `rsiEnabled` | `false` | RSI 进化循环总开关（显式 opt-in）。 |
+| `rsiMode` | `observe` | `observe` 只入档不写回；`skill-only` 把通过的 skill 变体写回在线 skill。 |
+| `rsiProposalsPerTick` | `2` | 每 tick 最多提案数。 |
+| `rsiMaxVariants` | `200` | 变异档案容量上限（超限修剪最弱非 applied 变体）。 |
+| `rsiNoveltyThreshold` | `0.05` | novelty 门禁：与档案最小 token-Jaccard 距离低于该值拒收。 |
+| `rsiProvider` | `spawn` | RSI 提案子代理 provider。 |
 
 记忆按工作区路径哈希自动隔离：同一项目的新对话复用记忆，其他项目不可见。
 
 ## 模型工具
 
-插件注册 4 个模型工具：
+插件注册 4 个基础模型工具：
 
 - `evolution_record` — 记录带证据的事实（自动校验 evidence_refs 与哈希）
 - `evolution_search` — BM25 检索事实与 skill（返回 stale 状态）
 - `evolution_promote` — 把 ≥3 条一致事实提升为 skill
 - `evolution_self_modify` — 审计代码修改提案（不执行）
 
+启用 RSI（`rsiEnabled: true`）后追加 3 个工具：
+
+- `evolution_rsi_tick` — 跑一个 RSI tick（提案 → 门禁 → 评估 → 归档 → 写回）
+- `evolution_archive_query` — 查询变异档案（Pareto 前沿 / 谱系 / 全量）
+- `evolution_sandbox_test` — 在一次性沙箱里语法检查/冒烟测试候选代码
+
 `/evolution` 命令用于高级检查：`help` / `list facts` / `list skills` /
-`review` / `show <id>` / `forget <id>`。
+`review` / `show <id>` / `forget <id>` / `rsi status|tick|pareto|lineage` /
+`archive variants|runs`。
 
 ## 目录结构
 
@@ -159,15 +178,23 @@ src/
   g2-runner.ts      # G2 异步评测 runner
   embedder.ts       # embeddings 客户端（OpenAI 兼容，可选）
   vector-index.ts   # 向量索引（持久化 + 余弦检索）
-  tools.ts          # 4 个模型工具
+  tools.ts          # 模型工具（4 基础 + 3 RSI，RSI 按配置注册）
   selfmodify.ts     # 修改提案审计与受保护路径
   security.ts       # 哈希、稳定序列化、路径安全
   mcp-server.ts     # MCP 桥接（跨 agent 复用记忆库）
   sqlite-store.ts   # SQLite 存储后端（可选，node:sqlite）
-tests/              # vitest（33 个文件、261 个用例）
+  rsi/              # RSI 进化循环（v2.2）
+    types.ts        #   循环契约（RsiProposal / RsiConfig / TickResult）
+    archive.ts      #   变异档案算法（Pareto / MAP-Elites / 岛屿 / novelty）
+    sandbox.ts      #   沙箱执行器（realpath 边界 + 命令白名单）
+    proposer.ts     #   提案子代理装配（档案现状 + 灵感样本 + 硬约束）
+    evaluator.ts    #   级联评估（L0 静态 → L1 冒烟 → L2 基准 → L3 回归）
+    loop.ts         #   tick 状态机 + 运行记录 + 写回回调
+tests/              # vitest（35 个文件、303 个用例）
 schemas/            # 记录格式 JSON Schema（v1alpha1）
 docs/DEPLOY.md      # LLM 可直接执行的部署教程
 docs/DEVELOPMENT.md # 开发指南（含 DSH 文档对照清单）
+docs/rsi-design.md  # RSI 进化循环设计（架构 / 数据模型 / 安全模型）
 CHANGELOG.md        # 版本变更记录
 ```
 
