@@ -66,6 +66,7 @@ async function setup(
     onAfterApply?: RsiLoopDeps["onAfterApply"];
     subagents?: RsiLoopDeps["subagents"];
     parent?: RsiLoopDeps["parent"];
+    rng?: RsiLoopDeps["rng"];
   } = {},
 ) {
   const root = await mkdtemp(path.join(tmpdir(), "evo-rsi-life-"));
@@ -101,6 +102,7 @@ async function setup(
     ...(options.onAfterApply ? { onAfterApply: options.onAfterApply } : {}),
     ...(options.subagents ? { subagents: options.subagents } : {}),
     ...(options.parent ? { parent: options.parent } : {}),
+    ...(options.rng ? { rng: options.rng } : {}),
   });
   return { root, store, loop };
 }
@@ -231,6 +233,8 @@ describe("RSI 循环健壮性：并发锁 / 岛迁移 / 重采样 / FIX", () => 
     const { root, loop } = await setup({
       subagents: fakeSubagents,
       parent: {} as Agent,
+      // rng=0 → UCB1 选首个未拉过的手臂（diagnose），使两段式路径确定。
+      rng: () => 0,
     });
     // 预置两个父代 + 一个与首个生成内容高度重复的档案变体。
     const store = (loop as unknown as { deps: RsiLoopDeps }).deps.store;

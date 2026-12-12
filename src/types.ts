@@ -253,8 +253,9 @@ export interface EvalReport {
   reason: string;
   /** 未达标（candidateScore < parentScore）的任务 id，供 FIX 模式定向修复。 */
   failedTaskIds?: string[];
-  /** L2/L3 评分口径：llm-judge（读内容判效用）或 retrieval（检索排名回退）。 */
-  scoringMode?: "llm-judge" | "retrieval";
+  /** L2/L3 评分口径：llm-judge（读内容判效用）/ retrieval（检索排名回退）/
+   *  execution（代码变体的真实执行评估）。 */
+  scoringMode?: "llm-judge" | "retrieval" | "execution";
 }
 
 export type VariantStatus = "evaluated" | "accepted" | "rejected" | "applied";
@@ -344,4 +345,10 @@ export interface RsiLoopState {
   bestQuality?: number;
   /** MAP-Elites 同格精英表：featureCell → 当前占据该格的 variantId。 */
   elites?: Record<string, string>;
+  /**
+   * 提案策略 bandit 状态（v2.4）：strategyId → { pulls, reward }。
+   * 用 UCB1 在多策略（diagnose 两段式 / direct 单段 / crossover 交叉）
+   * 之间做探索-利用权衡，避免长期锁死在单一提案方式。
+   */
+  bandit?: Record<string, { pulls: number; reward: number }>;
 }

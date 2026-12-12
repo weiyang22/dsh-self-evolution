@@ -55,14 +55,81 @@ const ATTRIBUTION_STOPWORDS = new Set([
  * 个出现在 assistantText 中。纯词面启发式——不判定因果，只剔除
  * 「输出与 skill 毫无词汇交集」的明确无关项。
  */
+export interface AttributionOptions {
+  /**
+   * 显式使用证据（v2.4）：agent 通过 skill 工具**实际加载**过的 skillId。
+   * 一旦命中即记功，不再依赖词面重叠——这是最强、最不可伪造的信号。
+   */
+  explicitlyUsed?: readonly string[];
+  /**
+   * 结构性回响检测（v2.4，默认开启）：比较代码行级重叠。
+   *
+   * 为什么需要它：代码/算法场景里 agent 常复用「过程」而不复用「措辞」
+   * （变量改名、注释重写），纯词面启发式会把真正有用的 skill 判为未遵循，
+   * 连续几轮后误淘汰。这里用「规范化代码行」做第二次机会：行去缩进、
+   * 去行尾注释、去空白后长度 ≥ 6 且含代码符号，双方各出现 ≥ 2 行即记功。
+   */
+  structuralEcho?: boolean;
+}
+
+/** 规范化代码行：去缩进/行尾注释/压缩空白；非代码行返回 null。 */
+export function normalizeCodeLine(line: string): string | null {
+  let s = line.replace(/\s+\/\/.*$/, "").replace(/\s+#.*$/, "").trim();
+  if (s.length < 6) return null;
+  if (!/[=()[\]{};`]/.test(s)) return null;
+  s = s.replace(/\s+/g, " ").toLowerCase();
+  return s;
+}
+
+/** 结构性回响：两条序列中共同出现的规范化代码行数量（去重）。 */
+export function structuralEcho(skillText: string, assistantText: string): number {
+  const target = new Set(
+    assistantText
+      .split(/\r?\n/)
+      .map(normalizeCodeLine)
+      .filter((l): l is string => l !== null),
+  );
+  if (target.size === 0) return 0;
+  const seen = new Set<string>();
+  let hits = 0;
+  for (const line of skillText.split(/\r?\n/)) {
+    const norm = normalizeCodeLine(line);
+    if (!norm || seen.has(norm)) continue;
+    if (!target.has(norm)) continue;
+    seen.add(norm);
+    hits += 1;
+  }
+  return hits;
+}
+
+/**
+ * 细粒度归因：从注入的 skill 中，筛选出「其内容词出现在近期 agent 输出」
+ * 的 skill——即 agent 实际可能参考过的。替代「会话注入全量记功」：
+ * 一轮注入 3 个 skill 时，只有真正被参考的那个记功，其余不稀释 EWMA。
+ *
+ * 判定（任一命中即记功，v2.4 三通道）：
+ *  1. 显式使用：skillId 在 options.explicitlyUsed 中；
+ *  2. 词面重叠：skill 的**非虚词 token**（长度 ≥ 2）至少 `minOverlapTerms`
+ *     个出现在 assistantText 中；纯词面启发式——不判定因果，只剔除
+ *     「输出与 skill 毫无词汇交集」的明确无关项；
+ *  3. 结构性回响（默认开启）：共同规范化代码行 ≥ 2（见 structuralEcho），
+ *     解决代码场景「复用过程不复用措辞」导致的误杀。
+ */
 export function selectCreditedSkills(
   injected: Array<{ skillId: string; content: string }>,
   assistantText: string,
   minOverlapTerms = 1,
+  options: AttributionOptions = {},
 ): string[] {
   const outTokens = new Set(tokenize(assistantText));
+  const explicit = new Set(options.explicitlyUsed ?? []);
+  const useEcho = options.structuralEcho ?? true;
   const credited: string[] = [];
   for (const skill of injected) {
+    if (explicit.has(skill.skillId)) {
+      credited.push(skill.skillId);
+      continue;
+    }
     const terms = tokenize(skill.content);
     const seen = new Set<string>();
     let hits = 0;
@@ -75,7 +142,13 @@ export function selectCreditedSkills(
         if (hits >= minOverlapTerms) break;
       }
     }
-    if (hits >= minOverlapTerms) credited.push(skill.skillId);
+    if (hits >= minOverlapTerms) {
+      credited.push(skill.skillId);
+      continue;
+    }
+    if (useEcho && structuralEcho(skill.content, assistantText) >= 2) {
+      credited.push(skill.skillId);
+    }
   }
   return credited;
 }

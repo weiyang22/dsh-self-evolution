@@ -29,6 +29,7 @@ import path from "node:path";
 
 import { matchDeclaredHash, readEvidenceFile, type EvidenceFile } from "./evidence-hash.js";
 import { safeRelativePath } from "./security.js";
+import { describeSymbolRelocation } from "./symbols.js";
 import type { EvidenceRef, EvolutionFact } from "./types.js";
 
 export type StaleStatus = "fresh" | "changed" | "missing" | "unknown";
@@ -115,7 +116,7 @@ export async function computeFactStaleness(
         if (cached) {
           const st = await stat(abs);
           if (st.mtimeMs === cached.mtimeMs && st.size === cached.size) {
-            const status = classify(ref, cached, safe);
+            const status = await enrichChanged(classify(ref, cached, safe), ref, cached.text, safe);
             if (status) return { factId: fact.factId, ...status, checkedAt };
             continue;
           }
@@ -136,7 +137,7 @@ export async function computeFactStaleness(
         });
         if (memo.size > HASH_MEMO_CAP) memo.clear();
       }
-      const status = classify(ref, file, safe);
+      const status = await enrichChanged(classify(ref, file, safe), ref, file.text, safe);
       if (status) return { factId: fact.factId, ...status, checkedAt };
     } catch (err) {
       return {
@@ -179,6 +180,26 @@ function classify(
     status: "changed",
     brokenRef: { path: safe, reason: "sha256 mismatch" },
   };
+}
+
+/**
+ * 哈希失配但符号仍可定位时，把「符号挪到哪了」写进 brokenRef.reason。
+ * 这样既保留 changed 语义（内容确实变了，不自动放行），又让 reviewer/UI
+ * 知道锚点只是被重构移动（v2.4 抗重构）。
+ */
+async function enrichChanged(
+  status: { status: "changed" | "missing"; brokenRef: { path: string; reason: string } } | null,
+  ref: EvidenceRef,
+  text: string,
+  safe: string,
+): Promise<{ status: "changed" | "missing"; brokenRef: { path: string; reason: string } } | null> {
+  if (!status || status.brokenRef.reason !== "sha256 mismatch" || !ref.symbol) return status;
+  const moved = await describeSymbolRelocation(text, ref.symbol, safe, {
+    startLine: ref.startLine,
+    endLine: ref.endLine,
+  });
+  if (moved) status.brokenRef.reason = `sha256 mismatch; ${moved}`;
+  return status;
 }
 
 /** 并发文件读分批执行，避免大库一次性打满文件描述符。 */

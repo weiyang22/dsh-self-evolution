@@ -24,11 +24,15 @@ function parseArgv(argv: string[]): {
       cwd = argv[++i];
     } else if (a === "--help" || a === "-h") {
       console.log(
-        "dsh-self-evolution MCP server\n\n" +
+        "dsh-self-evolution MCP server (v2.4)\n\n" +
           "Usage:\n" +
           "  tsx src/mcp-server-cli.ts [--storage-root <root>] [--workspace <cwd>]\n\n" +
-          "Tools: evolution_search / evolution_list / evolution_metrics\n" +
-          "Needs @modelcontextprotocol/sdk resolvable from DSH main checkout node_modules.",
+          "Tools (read-only): evolution_search / evolution_list / evolution_metrics /\n" +
+          "  evolution_recall_facts / evolution_archive_query / evolution_rsi_status\n\n" +
+          "SDK resolution: local node_modules first, then DSH_MAIN_PACKAGE_JSON checkout.\n" +
+          "Run standalone hosts (Codex / Antigravity / any MCP client) with:\n" +
+          "  pnpm add @modelcontextprotocol/sdk zod\n" +
+          "See docs/hosts.md for host-specific wiring.",
       );
       process.exit(0);
     }

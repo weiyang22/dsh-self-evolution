@@ -61,6 +61,8 @@ export interface ProposalContext {
   /** FIX 模式：针对 fixTarget 的失败做定向修复。 */
   fixMode?: boolean;
   fixTarget?: EvolutionVariant | null;
+  /** v2.4 轨迹反思：最近失败的分类汇总（failure taxonomy），供定向修复。 */
+  failureSummary?: ReadonlyArray<{ category: string; count: number; hint: string }>;
 }
 
 const MAX_ARTIFACT_CHARS = 2000;
@@ -266,11 +268,60 @@ export function buildFixPrompt(
     lines.push(describeVariant(ctx.parent, 1500));
     lines.push("");
   }
+  if (ctx.failureSummary && ctx.failureSummary.length > 0) {
+    lines.push("## Recent failure taxonomy (fix these classes first)");
+    for (const s of ctx.failureSummary.slice(0, 5)) {
+      lines.push(`- ${s.category} (x${s.count}): ${s.hint}`);
+    }
+    lines.push("");
+  }
   appendCommonContext(lines, { ...ctx, parent: null });
   lines.push("## Rules");
   lines.push("1. Output a corrected FULL replacement for the failed candidate's target (\"changeType\": \"full\").");
   lines.push("2. Directly address every item in failed_tasks / error_artifact.");
   lines.push("3. Reply with EXACTLY one proposal between the markers:");
+  lines.push(`${PROPOSAL_BEGIN}`);
+  lines.push('{ "kind": "skill", "target": "...", "changeType": "full", "change": "...", "rationale": "...", "expectedEffect": "..." }');
+  lines.push(`${PROPOSAL_END}`);
+  return lines.join("\n");
+}
+
+/**
+ * Crossover（v2.4）：把两个已通过变体的优势机制合并成一个新提案。
+ *
+ * 为什么由 LLM 做而不是代码拼接：技能文本与实现代码的「可合并单元」不是
+ * 语法块而是**机制**（例如 A 的分段策略 + B 的错误恢复），只有模型能判断
+ * 哪些片段语义兼容。因此 crossover 是提示层面的重组，不是文本 patch 合并；
+ * 合并产物仍要过完整评估门禁（不会因为「父母都好」而放行）。
+ */
+export function buildCrossoverPrompt(
+  ctx: ProposalContext,
+  parentA: EvolutionVariant,
+  parentB: EvolutionVariant,
+): string {
+  const lines: string[] = [];
+  lines.push("You are performing CROSSOVER in a self-improving harness.");
+  lines.push("Two independently verified variants are given below. Each passed the evaluation gate on its own, so each contains mechanisms that work.");
+  lines.push("Your job: design ONE new variant that combines the strongest mechanisms of both, targeting the same `target` when they share one (otherwise pick the target whose mechanism is more general).");
+  lines.push("");
+  lines.push("## Variant A");
+  lines.push(describeVariant(parentA, 3200));
+  lines.push("");
+  lines.push("## Variant B");
+  lines.push(describeVariant(parentB, 3200));
+  lines.push("");
+  if (ctx.failureSummary && ctx.failureSummary.length > 0) {
+    lines.push("## Known failure classes to avoid");
+    for (const s of ctx.failureSummary.slice(0, 5)) {
+      lines.push(`- ${s.category} (x${s.count}): ${s.hint}`);
+    }
+    lines.push("");
+  }
+  appendCommonContext(lines, { ...ctx, parent: null });
+  lines.push("## Crossover rules");
+  lines.push("1. Do NOT concatenate the two texts. Extract the *mechanism* (algorithm, ordering, guard, fallback) from each and re-express it coherently.");
+  lines.push("2. If the mechanisms conflict, prefer the one that generalizes better and say why in `rationale`.");
+  lines.push("3. Output exactly one proposal between the markers:");
   lines.push(`${PROPOSAL_BEGIN}`);
   lines.push('{ "kind": "skill", "target": "...", "changeType": "full", "change": "...", "rationale": "...", "expectedEffect": "..." }');
   lines.push(`${PROPOSAL_END}`);

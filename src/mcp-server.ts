@@ -100,25 +100,49 @@ async function loadSdk(): Promise<{
   StdioServerTransport: new () => unknown;
   z: ZodAny;
 }> {
-  // 从 DSH 主仓 node_modules 用 createRequire 解析 SDK/zod（穿透 pnpm 布局）。
-  // 共享 anchor 动态加载——插件零硬依赖（与 S1 OtlpFeedbackForwarder 同理念）。
+  // v2.4：解析顺序改为「先本地，后宿主仓」——桥接不再强依赖 DSH 检出。
+  //  1. 本包自身 node_modules（宿主已把 @modelcontextprotocol/sdk + zod 装进
+  //     插件依赖树，或插件以独立 CLI 部署时自带依赖）——跨宿主首选；
+  //  2. DSH 主仓的 node_modules（兼容 DSH 内嵌部署、穿透 pnpm 布局）；
+  //  3. 都失败 → 抛带安装指引的错误（不再静默崩溃）。
   const { createRequire } = await import("node:module");
-  const mainRequire = createRequire(dshMainPackageJson());
-  const sdkMod = mainRequire("@modelcontextprotocol/sdk/server/mcp.js") as {
-    McpServer: new (
-      info: { name: string; version: string },
-      opts: { capabilities: { tools: { listChanged: boolean } } },
-    ) => McpServerHandle;
-  };
-  const stdioMod = mainRequire(
-    "@modelcontextprotocol/sdk/server/stdio.js",
-  ) as { StdioServerTransport: new () => unknown };
-  const zodMod = mainRequire("zod") as unknown as ZodAny;
-  return {
-    McpServer: sdkMod.McpServer,
-    StdioServerTransport: stdioMod.StdioServerTransport,
-    z: zodMod,
-  };
+  const candidates: Array<{ label: string; anchor: string }> = [
+    { label: "plugin", anchor: import.meta.url },
+  ];
+  try {
+    candidates.push({ label: "dsh-main", anchor: dshMainPackageJson() });
+  } catch {
+    // 宿主仓不可定位不是错误：独立部署（Codex/Antigravity 等）本就没有它。
+  }
+  const errors: string[] = [];
+  for (const candidate of candidates) {
+    try {
+      const req = createRequire(candidate.anchor);
+      const sdkMod = req("@modelcontextprotocol/sdk/server/mcp.js") as {
+        McpServer: new (
+          info: { name: string; version: string },
+          opts: { capabilities: { tools: { listChanged: boolean } } },
+        ) => McpServerHandle;
+      };
+      const stdioMod = req("@modelcontextprotocol/sdk/server/stdio.js") as {
+        StdioServerTransport: new () => unknown;
+      };
+      const zodMod = req("zod") as unknown as ZodAny;
+      return {
+        McpServer: sdkMod.McpServer,
+        StdioServerTransport: stdioMod.StdioServerTransport,
+        z: zodMod,
+      };
+    } catch (err) {
+      errors.push(`${candidate.label}: ${(err as Error).message}`);
+    }
+  }
+  throw new Error(
+    "cannot load @modelcontextprotocol/sdk + zod for the evolution MCP server. " +
+      "Install them next to this package (pnpm add @modelcontextprotocol/sdk zod) " +
+      "or point DSH_MAIN_PACKAGE_JSON at a host checkout that provides them. " +
+      `Attempts: ${errors.join(" | ")}`,
+  );
 }
 
 export async function runEvolutionMcpServer(
@@ -308,6 +332,156 @@ export async function runEvolutionMcpServer(
           },
         ],
       };
+    },
+  );
+
+  server.registerTool(
+    "evolution_recall_facts",
+    {
+      title: "Evolution Recall Facts",
+      description:
+        "List evidence-backed facts for an experiment (default: current workspace). Read-only; use the DSH plugin for writes (evidence-gated evolution_record).",
+      inputSchema: {
+        experimentId: z
+          .string()
+          .describe("Workspace experiment id; omit for default")
+          .optional(),
+        subjectPrefix: z
+          .string()
+          .describe("Optional subject prefix filter (case-insensitive)")
+          .optional(),
+        limit: z.number().min(1).max(100).describe("Max facts").optional(),
+      },
+    },
+    async (args) => {
+      const expId = (args.experimentId as string | undefined) ?? defaultExpId;
+      const prefix = ((args.subjectPrefix as string | undefined) ?? "").toLowerCase();
+      const facts = await store.listFacts({ limit: 0, experimentId: expId });
+      const hits = facts
+        .filter((f) => (prefix ? f.subject.toLowerCase().startsWith(prefix) : true))
+        .slice(0, Number(args.limit ?? 20))
+        .map((f) => ({
+          factId: f.factId,
+          subject: f.subject,
+          statement: f.statement,
+          tags: f.tags,
+          source: f.source,
+          evidenceRefs: f.evidenceRefs?.map((r) => ({
+            path: r.path,
+            startLine: r.startLine,
+            endLine: r.endLine,
+            symbol: r.symbol,
+          })),
+        }));
+      return { content: [{ type: "text", text: JSON.stringify(hits, null, 2) }] };
+    },
+  );
+
+  server.registerTool(
+    "evolution_archive_query",
+    {
+      title: "Evolution Archive Query",
+      description:
+        "Query the RSI variant archive: pareto (Pareto front), lineage (ancestor chain of one variant), or all.",
+      inputSchema: {
+        query: z.enum(["pareto", "lineage", "all"]).describe("Query kind"),
+        variantId: z
+          .string()
+          .describe("Required for query=lineage")
+          .optional(),
+        experimentId: z
+          .string()
+          .describe("Workspace experiment id; omit for default")
+          .optional(),
+        limit: z.number().min(1).max(100).describe("Max variants").optional(),
+      },
+    },
+    async (args) => {
+      const expId = (args.experimentId as string | undefined) ?? defaultExpId;
+      const { paretoFront, lineageOf } = await import("./rsi/archive.js");
+      const variants = await store.listVariants({
+        limit: 0,
+        ...(expId ? { experimentId: expId } : {}),
+      });
+      const kind = String(args.query ?? "all");
+      let out: unknown;
+      if (kind === "pareto") {
+        out = paretoFront(variants).map((v) => ({
+          variantId: v.variantId,
+          kind: v.kind,
+          target: v.target,
+          quality: v.metrics.quality,
+          cost: v.metrics.cost,
+          novelty: v.metrics.novelty,
+          status: v.status,
+        }));
+      } else if (kind === "lineage") {
+        const id = args.variantId as string | undefined;
+        if (!id) throw new Error("variantId is required for query=lineage");
+        const byId = new Map(variants.map((v) => [v.variantId, v]));
+        const v = byId.get(id);
+        if (!v) throw new Error(`variant not found: ${id}`);
+        out = lineageOf(v, byId).map((x) => ({
+          variantId: x.variantId,
+          parentId: x.parentId,
+          target: x.target,
+          passed: x.evalReport.passed,
+          quality: x.metrics.quality,
+        }));
+      } else {
+        out = variants.slice(0, Number(args.limit ?? 50)).map((v) => ({
+          variantId: v.variantId,
+          kind: v.kind,
+          target: v.target,
+          status: v.status,
+          islandId: v.islandId,
+          featureCell: v.featureCell,
+          quality: v.metrics.quality,
+          generation: v.generation,
+        }));
+      }
+      return { content: [{ type: "text", text: JSON.stringify(out, null, 2) }] };
+    },
+  );
+
+  server.registerTool(
+    "evolution_rsi_status",
+    {
+      title: "Evolution RSI Status",
+      description:
+        "Report RSI loop state: generation/ticks, best variant, MAP-Elites cells and the proposal-strategy bandit arms.",
+      inputSchema: {
+        experimentId: z
+          .string()
+          .describe("Workspace experiment id; omit for default")
+          .optional(),
+      },
+    },
+    async (args) => {
+      const expId = (args.experimentId as string | undefined) ?? defaultExpId;
+      const [state, variants] = await Promise.all([
+        store.getRsiState(),
+        store.listVariants({ limit: 0, ...(expId ? { experimentId: expId } : {}) }),
+      ]);
+      const { describeBandit } = await import("./rsi/bandit.js");
+      const passed = variants.filter((v) => v.evalReport.passed);
+      const out = {
+        generation: state.generation,
+        totalTicks: state.totalTicks,
+        lastTickAt: state.lastTickAt,
+        bestVariantId: state.bestVariantId,
+        bestQuality: state.bestQuality,
+        elites: state.elites ?? {},
+        bandit: state.bandit ?? {},
+        banditSummary: describeBandit(state.bandit ?? {}),
+        variants: {
+          total: variants.length,
+          passed: passed.length,
+          rejected: variants.length - passed.length,
+          applied: variants.filter((v) => v.status === "applied").length,
+        },
+      };
+      return { content: [{ type: "text", text: JSON.stringify(out, null, 2) }] };
     },
   );
 

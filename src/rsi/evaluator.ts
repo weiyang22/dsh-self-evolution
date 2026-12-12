@@ -30,6 +30,7 @@ import type {
 } from "../types.js";
 import { checkProtectedPath } from "../security.js";
 import { SandboxRunner } from "./sandbox.js";
+import { detectContamination, describeContamination } from "./contamination.js";
 
 export interface EvaluatorConfig {
   /** 必须严格优于父代（默认 true；种子变体无父代，自动豁免）。 */
@@ -56,14 +57,24 @@ export const DEFAULT_EVALUATOR_CONFIG: EvaluatorConfig = {
 
 export interface EvaluatorDeps {
   /**
-   * 构建全量 Recall 索引（可同步或异步）：必须包含**全部在线 skills/facts**，
-   * 并将 overrides 中的同名 skill 替换为候选内容（新名字则追加）。
+   * 构建全量 Recall 索引（可同步或异步）：必须包含**同一实验作用域内的
+   * 全部在线 skills/facts**（按 experimentId 隔离，防跨工作区污染），并将
+   * overrides 中的同名 skill 替换为候选内容（新名字则追加）。
    * 这保证检索回退路径的候选与父代都在同一真实竞争池中比较。
    */
-  buildIndex: (overrides: Array<{ name: string; content: string }>) => Recall | Promise<Recall>;
+  buildIndex: (
+    overrides: Array<{ name: string; content: string }>,
+    experimentId?: string,
+  ) => Recall | Promise<Recall>;
   sandbox: SandboxRunner;
-  /** 评测任务全集或惰性加载器（未给 heldoutTasks 时按 heldoutRatio 切分）。 */
-  tasks: EvalTask[] | (() => Promise<EvalTask[]>);
+  /**
+   * 评测任务全集或作用域感知加载器（v2.4 修复：按 experimentId 读 per-scope
+   * `eval/<experimentId>/tasks.v1.jsonl`，缺失才回退全局文件）。
+   * 未给 heldoutTasks 时按 heldoutRatio 确定性切分。
+   */
+  tasks:
+    | EvalTask[]
+    | ((experimentId?: string) => Promise<EvalTask[]>);
   /** 显式 held-out 回归任务集（与 tasks 不重叠）。 */
   heldoutTasks?: EvalTask[];
   /** LLM 效用判分（G2 judgeSkillUsefulness 同签名）；返回 null 触发整体回退。 */
@@ -86,6 +97,21 @@ export interface EvaluateInput {
   fullEvalThreshold?: number;
   /** 按当前会话装配的 LLM 判分器（优先于 deps.judge）。 */
   judge?: (taskQuery: string, guidance: string) => Promise<number | null>;
+  /** 实验作用域（工作区哈希）：索引池、任务集与证据锚点全部按此隔离。 */
+  experimentId?: string;
+  /** 本次评估的工作区根（供 Shadow Workspace 执行评估读取只读源）。 */
+  workspaceRoot?: string;
+  /** v2.4：代码变体的真实执行评估（Shadow Worktree + 命令式验证）。 */
+  codeEval?: {
+    /** 在隔离副本中执行验证命令，返回客观分数（0-1）与失败摘要。 */
+    run: (input: {
+      target: string;
+      payload: string;
+      parentPayload?: string;
+      /** 本次评估的工作区根（影子副本的只读来源）。 */
+      workspaceRoot?: string;
+    }) => Promise<{ score: number; parentScore: number; ok: boolean; detail: string } | null>;
+  };
 }
 
 export interface EvaluateOutcome {
@@ -244,7 +270,7 @@ export class CascadeEvaluator {
       let llmCalls = 0;
       let failed = false;
       // 种子变体无父代：找当前在线索引中最相关的替代 skill 作为基线。
-      const altIndex = input.parentSkill ? null : await this.deps.buildIndex([]);
+      const altIndex = input.parentSkill ? null : await this.deps.buildIndex([], input.experimentId);
       for (const task of tasks) {
         const cand = await judge(task.query, input.payload);
         llmCalls += 1;
@@ -281,12 +307,13 @@ export class CascadeEvaluator {
     }
 
     // 检索回退：候选索引与父代索引都包含全量在线 skills（同池竞争）。
-    const candidateIndex = await this.deps.buildIndex([
-      { name: input.target, content: input.payload },
-    ]);
+    const candidateIndex = await this.deps.buildIndex(
+      [{ name: input.target, content: input.payload }],
+      input.experimentId,
+    );
     const parentIndex = parentContent !== null
-      ? await this.deps.buildIndex([{ name: parentName, content: parentContent }])
-      : await this.deps.buildIndex([]);
+      ? await this.deps.buildIndex([{ name: parentName, content: parentContent }], input.experimentId)
+      : await this.deps.buildIndex([], input.experimentId);
     const results = tasks.map((task) => {
       const withCand = candidateIndex.search({
         query: task.query,
@@ -317,7 +344,9 @@ export class CascadeEvaluator {
     const metrics: Record<string, number> = {};
     let llmCalls = 0;
     let sandboxRuns = 0;
-    let scoringMode: "llm-judge" | "retrieval" | undefined;
+    let execRuns = 0;
+    let execDetail: string | undefined;
+    let scoringMode: "llm-judge" | "retrieval" | "execution" | undefined;
 
     const finish = (
       level: number,
@@ -329,7 +358,7 @@ export class CascadeEvaluator {
       const durationMs = Date.now() - startedAt;
       const processedChars = (input.proposalChars ?? 0) + input.payload.length;
       // 归一化代价：每次 LLM 调用 0.08，每 4k 字符 0.02，每次沙箱 0.05，
-      // 每 30s 耗时 0.1，上限 1。短路越早、判分越少，cost 越低。
+      // 每次真实执行 0.25，每 30s 耗时 0.1，上限 1。
       const cost = Math.min(
         1,
         Number(
@@ -337,6 +366,7 @@ export class CascadeEvaluator {
             llmCalls * 0.08 +
             (processedChars / 4096) * 0.02 +
             sandboxRuns * 0.05 +
+            execRuns * 0.25 +
             (durationMs / 30_000) * 0.1
           ).toFixed(4),
         ),
@@ -344,13 +374,16 @@ export class CascadeEvaluator {
       metrics["llmCalls"] = llmCalls;
       metrics["durationMs"] = durationMs;
       if (scoringMode) metrics["llmJudge"] = scoringMode === "llm-judge" ? 1 : 0;
+      if (scoringMode) metrics["executionMode"] = scoringMode === "execution" ? 1 : 0;
+      const fullReason =
+        execDetail !== undefined ? `${reason} [exec] ${execDetail}` : reason;
       return {
         report: {
           level,
           passed,
           results,
           metrics,
-          reason,
+          reason: fullReason,
           ...(failedTaskIds?.length ? { failedTaskIds } : {}),
           ...(scoringMode ? { scoringMode } : {}),
         },
@@ -389,7 +422,10 @@ export class CascadeEvaluator {
         : tasks;
 
     const explicitHeldout = this.deps.heldoutTasks && this.deps.heldoutTasks.length > 0;
-    const rawTasks = typeof this.deps.tasks === "function" ? await this.deps.tasks() : this.deps.tasks;
+    const rawTasks =
+      typeof this.deps.tasks === "function"
+        ? await this.deps.tasks(input.experimentId)
+        : this.deps.tasks;
     const split = explicitHeldout
       ? { bench: rawTasks, heldout: this.deps.heldoutTasks! }
       : splitTasksDeterministic(rawTasks, this.config.heldoutRatio ?? 0.3);
@@ -398,10 +434,52 @@ export class CascadeEvaluator {
       ? relevant(split.heldout)
       : relevant(split.heldout).filter((t) => !bench.some((b) => b.id === t.id));
 
+    // v2.4：held-out 泄漏守卫（防 metric gaming）。候选若把 held-out 任务的
+    // 输入/期望硬编码进去，分数会虚高而真实能力不变 → 命中即 fail-closed。
+    if (heldout.length > 0) {
+      const findings = detectContamination(input.payload, heldout);
+      if (findings.length > 0) {
+        metrics["contaminated"] = 1;
+        return finish(
+          2,
+          false,
+          `held-out leakage detected: ${describeContamination(findings)}`,
+          0,
+        );
+      }
+      metrics["contaminated"] = 0;
+    }
+
     // L2 基准：候选全文 vs 父代全文。
     let quality = 0;
     let parentQuality = 0;
-    if (bench.length > 0) {
+    let executed = false;
+
+    // v2.4：代码变体走**真实执行评估**（Shadow Worktree + 验证命令），
+    // 不再用「LLM 读代码猜分数」——这是算法/工程迭代场景的效度前提。
+    if (input.kind === "code" && input.codeEval) {
+      const exec = await input.codeEval.run({
+        target: input.target,
+        payload: input.payload,
+        ...(input.parent?.payload ? { parentPayload: input.parent.payload } : {}),
+        ...(input.workspaceRoot ? { workspaceRoot: input.workspaceRoot } : {}),
+      });
+      if (exec) {
+        execRuns += 1;
+        executed = true;
+        quality = exec.score;
+        parentQuality = exec.parentScore;
+        scoringMode = "execution";
+        metrics["execScore"] = exec.score;
+        metrics["execParentScore"] = exec.parentScore;
+        metrics["execOk"] = exec.ok ? 1 : 0;
+        metrics["l2"] = 1;
+        if (!exec.ok) metrics["execFailed"] = 1;
+        execDetail = exec.detail;
+      }
+    }
+
+    if (!executed && bench.length > 0) {
       const l2 = await this.scoreTasks(bench, input);
       llmCalls += l2.llmCalls;
       scoringMode = l2.mode;
@@ -414,17 +492,19 @@ export class CascadeEvaluator {
       metrics["parentQuality"] = parentQuality;
       metrics["benchTaskCount"] = results.length;
     }
-    metrics["l2"] = bench.length > 0 ? 1 : -1;
+    metrics["l2"] = executed || bench.length > 0 ? 1 : -1;
 
     // L3 回归：独立 held-out 任务集（DGM 动态门槛决定是否值得跑全量）。
+    // 已被真实执行评估覆盖的 code 变体跳过（执行本身含全量测试回归）。
     let regressionRate = 0;
     const threshold = input.fullEvalThreshold ?? this.config.fullEvalThreshold ?? 0;
     const skipL3 =
-      heldout.length > 0 &&
-      threshold > 0 &&
-      input.parent !== null &&
-      quality < threshold;
-    if (heldout.length > 0 && !skipL3) {
+      executed ||
+      (heldout.length > 0 &&
+        threshold > 0 &&
+        input.parent !== null &&
+        quality < threshold);
+    if (!executed && heldout.length > 0 && !skipL3) {
       const l3 = await this.scoreTasks(heldout, input);
       llmCalls += l3.llmCalls;
       const regressions = l3.results.filter((r) => r.candidateScore < r.parentScore);

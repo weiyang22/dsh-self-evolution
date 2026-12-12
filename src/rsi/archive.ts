@@ -45,12 +45,57 @@ export function variantDominates(
 
 /** quality → 分桶（0-0.25 / 0.25-0.5 / 0.5-0.75 / 0.75-1.0）。 */
 export function qualityBucket(quality: number): number {
-  return Math.min(3, Math.max(0, Math.floor(quality * 4)));
+  const q = Number.isFinite(quality) ? quality : 0;
+  return Math.min(3, Math.max(0, Math.floor(q * 4)));
 }
 
-/** 特征单元键：kind:qualityBucket。 */
-export function featureCellOf(v: Pick<EvolutionVariant, "kind" | "metrics">): string {
-  return `${v.kind}:${qualityBucket(v.metrics.quality)}`;
+/** cost → 分桶（低 <0.25 / 中 <0.6 / 高）：奖励「同样好但更省」的变体。 */
+export function costBucket(cost: number): number {
+  const c = Number.isFinite(cost) ? cost : 0;
+  if (c < 0.25) return 0;
+  if (c < 0.6) return 1;
+  return 2;
+}
+
+/** novelty → 分桶（低 <0.15 / 中 <0.4 / 高）：保留离群探索者。 */
+export function noveltyBucket(novelty: number): number {
+  const n = Number.isFinite(novelty) ? novelty : 0;
+  if (n < 0.15) return 0;
+  if (n < 0.4) return 1;
+  return 2;
+}
+
+/**
+ * 目标键：把 target 粗粒度分组（技能名取首段、路径取前两级），
+ * 让「同一子系统」的变体互相竞争，同时避免 cell 数量爆炸。
+ */
+export function targetKey(target: string): string {
+  const cleaned = target
+    .replace(/\\/g, "/")
+    .replace(/\.[A-Za-z0-9]+$/, "")
+    .toLowerCase();
+  const parts = cleaned.split("/").filter(Boolean);
+  if (parts.length === 0) return "root";
+  if (parts.length === 1) return parts[0]!;
+  return `${parts[0]}/${parts[1]}`;
+}
+
+/**
+ * MAP-Elites 特征单元键（v2.4 多维化，修复 review 指出的「degenerate to
+ * single axis kind:qualityBucket」）：kind × 目标子系统 × 质量 × 代价 × 新颖度。
+ * 四个维度让档案同时保留「更好 / 更省 / 更新奇」三类占据者，避免只按
+ * 质量分桶时探索者被系统性剪掉。
+ */
+export function featureCellOf(
+  v: Pick<EvolutionVariant, "kind" | "metrics"> & { target?: string },
+): string {
+  return [
+    v.kind,
+    v.target ? targetKey(v.target) : "any",
+    `q${qualityBucket(v.metrics.quality)}`,
+    `c${costBucket(v.metrics.cost)}`,
+    `n${noveltyBucket(v.metrics.novelty)}`,
+  ].join(":");
 }
 
 /**
@@ -366,6 +411,38 @@ export function selectPruneVictims(
     excess -= 1;
   }
   return victims;
+}
+
+// ─── Top-k 择优（供灵感/迁移/跨代选择使用）────────────────────────────
+
+/**
+ * 确定性 Top-k 择优（v2.4）：排序键 = passed 优先 → quality 降序 → cost 升序
+ * → createdAt 降序。等价于「在同等质量下奖励更省、更新的变体」，供
+ * crossover 选双亲、迁移选精英、以及 UI 展示 Pareto 前置 k 项使用。
+ */
+export function selectTopK(
+  variants: EvolutionVariant[],
+  k: number,
+  opts: { requirePassed?: boolean } = {},
+): EvolutionVariant[] {
+  if (k <= 0) return [];
+  const pool = opts.requirePassed
+    ? variants.filter((v) => v.evalReport.passed === true)
+    : variants;
+  return [...pool]
+    .sort((a, b) => {
+      const pa = a.evalReport.passed ? 1 : 0;
+      const pb = b.evalReport.passed ? 1 : 0;
+      if (pa !== pb) return pb - pa;
+      if (Math.abs(a.metrics.quality - b.metrics.quality) > 1e-9) {
+        return b.metrics.quality - a.metrics.quality;
+      }
+      if (Math.abs(a.metrics.cost - b.metrics.cost) > 1e-9) {
+        return a.metrics.cost - b.metrics.cost;
+      }
+      return b.createdAt.localeCompare(a.createdAt);
+    })
+    .slice(0, k);
 }
 
 // ─── 停滞检测（ShinkaEvolve 停滞孵化新岛的启发式）───────────────────────

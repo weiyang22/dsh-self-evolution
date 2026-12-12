@@ -108,11 +108,11 @@ describe("SandboxRunner", () => {
       // git 选项注入（-c 可改 hooksPath 等执行配置）。
       await expect(
         sb.runCommand(dir, "git", ["-c", "core.hooksPath=/tmp/x", "status"]),
-      ).rejects.toThrow(/option injection/);
+      ).rejects.toThrow(/denied option in argv/);
       // node -e 任意代码执行（冒烟只允许运行候选文件或 --check）。
       await expect(
         sb.runCommand(dir, "node", ["-e", "process.exit(0)"]),
-      ).rejects.toThrow(/option injection/);
+      ).rejects.toThrow(/denied option in argv/);
       // `--` 分隔符之后的参数放行。
       const ok = await sb.runCommand(dir, "git", ["status", "--", "."]);
       expect(ok.blocked).toBeUndefined();

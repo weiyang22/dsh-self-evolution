@@ -142,6 +142,11 @@ dsh plugin --profile <profile名> add "$(pwd)"
 | `rsiRequireImprovement` | `true` | 是否必须严格优于父代（含种子 vs 无候选基线）。 |
 | `rsiHeldoutRatio` | `0.3` | 未提供独立 held-out 文件时，从评测集确定性切出的回归集比例。 |
 | `rsiMigrationInterval` | `10` | 岛间迁移间隔（每 N 代复制各岛精英到相邻岛；0 = 关闭）。 |
+| `rsiExecEnabled` | `false` | 真实执行评估开关：在影子工作区跑测试命令给 code 变体打分（关闭则只走 LLM 判分）。 |
+| `rsiExecCommand` | `""` | 执行命令（如 `python` / `node` / `pnpm`）；空则即使开启也不执行。 |
+| `rsiExecArgs` | `[]` | 命令参数（如 `["-m","pytest","-q"]`）。 |
+| `rsiExecExtensions` | `[]` | 触发执行的扩展名列表（如 `[".py",".ts"]`）；留空则对全部 code 变体使用默认命令。 |
+| `rsiExecTimeoutMs` | `120000` | 单次执行超时（毫秒）。 |
 
 记忆按工作区路径哈希自动隔离：同一项目的新对话复用记忆，其他项目不可见。
 
@@ -159,6 +164,10 @@ dsh plugin --profile <profile名> add "$(pwd)"
 - `evolution_rsi_tick` — 跑一个 RSI tick（提案 → 门禁 → 评估 → 归档 → 写回）
 - `evolution_archive_query` — 查询变异档案（Pareto 前沿 / 谱系 / 全量）
 - `evolution_sandbox_test` — 在一次性沙箱里语法检查/冒烟测试候选代码
+
+独立 MCP 桥接（不依赖 DSH 主仓）额外提供 3 个只读工具：
+`evolution_recall_facts` / `evolution_archive_query` / `evolution_rsi_status`，
+接入方式见 **[docs/hosts.md](./docs/hosts.md)**（DSH / Codex / Antigravity / 任意 MCP 客户端）。
 
 `/evolution` 命令用于高级检查：`help` / `list facts` / `list skills` /
 `review` / `show <id>` / `forget <id>` /
@@ -187,22 +196,29 @@ src/
   embedder.ts       # embeddings 客户端（OpenAI 兼容，可选）
   vector-index.ts   # 向量索引（持久化 + 余弦检索）
   tools.ts          # 模型工具（4 基础 + 3 RSI，RSI 按配置注册）
+  symbols.ts        # 符号区间重定位（TS AST 优先、词法回退，抗重构）
   selfmodify.ts     # 修改提案审计与受保护路径
   security.ts       # 哈希、稳定序列化、路径安全
-  mcp-server.ts     # MCP 桥接（跨 agent 复用记忆库）
+  mcp-server.ts     # MCP 桥接（跨 agent 复用记忆库；SDK 解析不依赖 DSH 主仓）
   sqlite-store.ts   # SQLite 存储后端（可选，node:sqlite）
   rsi/              # RSI 进化循环
     types.ts        #   循环契约统一出口（RsiProposal / RsiConfig / TickResult）
-    archive.ts      #   变异档案算法（Pareto / 真 MAP-Elites / 岛迁移 / novelty / 修剪）
-    sandbox.ts      #   沙箱执行器（realpath 边界 + 拒绝列表 + TS 类型擦除冒烟）
-    proposer.ts     #   两段式诊断与实现 + SEARCH/REPLACE diff + 密钥脱敏 + FIX 提示
-    evaluator.ts    #   级联评估（L0 静态 → L1 冒烟 → L2 LLM 判分 → L3 独立 held-out）
-    loop.ts         #   tick 状态机（互斥锁 + 重采样 + 账本写回 + approve/rollback）
-tests/              # vitest（38 个文件、327 个用例）
+    archive.ts      #   变异档案算法（Pareto / 多维 MAP-Elites / 岛迁移 / novelty / Top-k / 修剪）
+    sandbox.ts      #   沙箱执行器（realpath 边界 + 命令策略分层 + TS 类型擦除冒烟）
+    executor.ts     #   真实执行评估（影子工作区跑测试命令，原工作区零污染）
+    contamination.ts#   held-out 泄漏守卫（verbatim + 8-gram shingle 覆盖率）
+    taxonomy.ts     #   失败分类与修复提示（FIX 模式回灌）
+    bandit.ts       #   多策略 UCB1 选择（diagnose / direct / crossover）
+    proposer.ts     #   两段式诊断与实现 + Crossover + SEARCH/REPLACE diff + 密钥脱敏
+    evaluator.ts    #   级联评估（L0 静态 → 泄漏守卫 → L1 冒烟 → L2 真实执行/LLM 判分 → L3 held-out）
+    loop.ts         #   tick 状态机（互斥锁 + 策略 bandit + 账本写回 + approve/rollback）
+  symbols.ts        # 符号区间重定位（TS AST 优先、词法回退，抗重构）
+tests/              # vitest（40 个文件、363 个用例）
 schemas/            # 记录格式 JSON Schema（v1alpha1）
 docs/DEPLOY.md      # LLM 可直接执行的部署教程
 docs/DEVELOPMENT.md # 开发指南（含 DSH 文档对照清单）
 docs/rsi-design.md  # RSI 进化循环设计（架构 / 数据模型 / 安全模型）
+docs/hosts.md       # 跨宿主接入（DSH / Codex / Antigravity / 任意 MCP 客户端）
 CHANGELOG.md        # 版本变更记录
 ```
 

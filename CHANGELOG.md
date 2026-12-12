@@ -2,6 +2,69 @@
 
 本项目的所有重要变更记录在此文件中。
 
+## 2.4.0 (2026-12-13) · 外部 Review 修复：真实执行 · 泄漏守卫 · 跨宿主移植
+
+依据外部 review 对 v2.3.0 的实证缺陷逐条修复，测试规模从 38 文件 / 327 用例
+扩展到 **40 文件 / 363 用例**（`pnpm check` 全绿）。
+
+### 隔离与正确性（review 缺陷 ①②）
+
+- **per-scope 评测集接线修复**：`index.ts` 的 `loadRsiTasks` 改为按
+  `experimentId` 分键缓存，作用域集优先、全局集回退——此前硬编码只读全局
+  `defaultEvalTasksPath`，导致 `scopedEvalTasksPath` 成为死配置。
+- **跨工作区污染修复**：`buildIndex` 与 `onlineSkills` 现在传入
+  `experimentId` 过滤 facts 与在线 skill；`applySkillVariant` 按变体自身
+  `experimentId` 定位 skill，写回不再串味。
+
+### 真实执行评估（review 能力缺口 1）
+
+- 新增 `src/rsi/executor.ts`：`WorkspaceExecutor` 在工作区影子副本中运行候选
+  与父代，按测试计数（vitest/jest/pytest/go/cargo 风格）或退出码给分；
+  沙箱拷贝后丢弃，**原工作区文件零污染**。
+- `CascadeEvaluator` 增 `codeEval` 通道：`kind === "code"` 时优先真实执行，
+  `scoringMode: "execution"`，执行成本计入 `metrics.cost`；未配置或命令缺失
+  时自动回退 LLM 判分。
+- 默认关闭：需显式配置 `rsiExecEnabled` + `rsiExecCommand`（可选 `rsiExecArgs` / `rsiExecExtensions` /
+  `rsiExecTimeoutMs`）。
+
+### 进化搜索质变（review 缺陷 ④）
+
+- **多维 MAP-Elites 网格**：cell 键从退化的 `kind:qualityBucket` 升级为
+  `kind:target:q:c:n`（目标粗粒度分组 + 质量/成本/新颖度分桶）。
+- **Top-k 择优**：新增 `selectTopK`，统计与淘汰一律在 passed 变体内按
+  质量→成本→创建时间排序。
+- **Crossover 提案**：新增 `buildCrossoverPrompt`（提取机制重写，非文本拼接），
+  要求至少两个 passed 变体才启用。
+- **多策略 UCB1 bandit**：`src/rsi/bandit.ts` 在 diagnose/direct/crossover
+  之间按历史奖励选择策略，奖励与统计落盘在 `RsiLoopState.bandit`。
+
+### 反思与归因（review 缺陷 ⑤）
+
+- 新增 `src/rsi/taxonomy.ts`：失败分类（empty/budget/protected-path/structure/
+  syntax/leakage/regression/no-improvement/heldout-regression/novelty/evidence/
+  tooling/unknown），每类带修复提示；FIX 模式提示回灌近期失败类型摘要。
+- 归因升级为三通道：显式使用、词面 token 重叠、**结构回响**（规范化代码行
+  交集 ≥2）。代码/算法场景不再因「用对了但没用原词」而误撤 skill。
+
+### 泄漏守卫与抗重构（review 缺陷③能力补齐）
+
+- 新增 `src/rsi/contamination.ts`：held-out 文本前置于 L2 评测之前检测
+  （40 字符 verbatim 命中或 8-gram shingle 覆盖率 ≥0.35 → 判泄漏失败）。
+- 新增 `src/symbols.ts`：TypeScript AST 优先、词法回退的符号区间重定位；
+  `staleness.ts` 在 `sha256 mismatch` 且带 symbol 时追加「原在 a-b 行，现移至
+  c-d 行」，把合理重构与真实破坏区分开。
+
+### 沙箱与跨宿主（review 缺陷 ③⑥）
+
+- 沙箱命令策略分层：全局拒绝 `-c/-e/-p/-i/--config` 等 → 每命令拒绝表 →
+  每命令选项允许表 → 子命令 allow/deny；允许 python/pytest/uv/cargo/go/
+  dotnet/java/npx/pnpm 的**只读或验证类**子命令（git 仍禁 push/pull/fetch 等）。
+- `mcp-server.ts` 不再强依赖 DSH 主仓：SDK/zod 解析顺序改为「插件自身 →
+  尽力尝试 DSH 主仓」，两者皆无时给出安装指引；新增 3 个只读工具
+  `evolution_recall_facts` / `evolution_archive_query` / `evolution_rsi_status`。
+- 新增 `docs/hosts.md`：DSH 原生、独立 MCP 桥接、Codex、Antigravity 的接入
+  方式与最小验证步骤。
+
 ## 2.3.0 (2026-12-13) · Owner Review 全量修复与进化搜索质变
 
 依据 `reports/owner-review-v2.2.0.md` 一次性完成 P0（评估效度与写回安全）、

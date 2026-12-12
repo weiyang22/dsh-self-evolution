@@ -50,12 +50,172 @@ export interface SandboxCommandResult {
   blocked?: string;
 }
 
-/** 允许在沙箱内运行的命令白名单（可执行文件名 → 允许的参数模式）。 */
+/**
+ * 允许在沙箱内运行的命令白名单（v2.4：扩展到算法/工程真实执行评估所需的
+ * 运行时——python/pytest/uv/cargo/go/dotnet/java/npx/pnpm——但仍按「选项
+ * 允许表 + 子命令允许/拒绝表」逐命令约束，见 COMMAND_POLICIES）。
+ */
 const COMMAND_ALLOWLIST: ReadonlySet<string> = new Set([
   "node",
   "git",
   "tsc",
+  "python",
+  "python3",
+  "pytest",
+  "uv",
+  "cargo",
+  "go",
+  "dotnet",
+  "java",
+  "npx",
+  "pnpm",
 ]);
+
+/**
+ * 跨命令一律拒绝的选项（配置注入 / 任意代码执行 / 改写仓库布局）：
+ *  - git: `-c` / `--config*` 可改 core.hooksPath 等执行配置；`--git-dir`、
+ *    `--work-tree`、`--exec-path` 可逃逸边界；`--upload-pack` 可执行外部程序。
+ *  - python: `-c` 任意代码；`-i` 交互。
+ *  - node: `-e` / `-p` 任意代码。
+ */
+const GLOBAL_DENIED_OPTIONS: readonly RegExp[] = [
+  /^-c$/,
+  /^-C$/,
+  /^--config(=|$)/,
+  /^--config-env(=|$)/,
+  /^--git-dir(=|$)/,
+  /^--work-tree(=|$)/,
+  /^--exec-path(=|$)/,
+  /^--upload-pack(=|$)/,
+  /^--receive-pack(=|$)/,
+  /^--no-verify$/,
+  /^--hook[= ]/,
+  /^-e$/, // node/python 任意代码
+  /^-p$/, // node 任意代码（pytest 的 -p 在 pytest 策略里被显式放行）
+  /^-i$/, // python 交互
+  /^--eval(=|$)/,
+];
+
+/**
+ * 每命令的选项策略 + 子命令策略。
+ *  - `options`：允许的选项 token 模式（正则匹配整个 token）。
+ *  - `denies`：显式拒绝（优先于 options）。
+ *  - `subcommands`：第一个非选项 token 的允许/拒绝表（防 `pip install`、
+ *    `cargo add`、`go get` 之类联网动作）。
+ */
+interface CommandPolicy {
+  options: readonly RegExp[];
+  denies?: readonly RegExp[];
+  allowNoSubcommand?: boolean;
+  subcommands?: { allow?: readonly RegExp[]; deny?: readonly RegExp[] };
+}
+
+const COMMAND_POLICIES: Readonly<Record<string, CommandPolicy>> = {
+  node: {
+    options: [
+      /^--check$/,
+      /^--version$/,
+      /^-v$/,
+      /^--no-warnings$/,
+      /^--enable-source-maps$/,
+      /^--experimental-[a-z-]+$/,
+      /^--max-old-space-size=\d+$/,
+    ],
+    allowNoSubcommand: true,
+  },
+  git: {
+    options: [
+      /^--(stat|short|name-only|numstat|porcelain|oneline|graph|all|decorate|cached|staged|unified=\d+|no-color|color(=.*)?|diff-filter=[AMDCRU]+|apply|check|reverse|binary|no-pager|since=.*|until=.*|format=.*|pretty=.*|summary|quiet|exit-code|full-index|abbrev=\d+)$/,
+      /^-(p|u|n\d*|U\d+)$/,
+    ],
+    // 联网/改写远端/改仓库布局：一律拒绝。
+    subcommands: { deny: [/^(push|pull|fetch|clone|remote|submodule|filter-branch|gc|prune|repack|init|worktree)$/] },
+  },
+  tsc: {
+    options: [
+      /^--noEmit$/,
+      /^--strict$/,
+      /^--skipLibCheck$/,
+      /^--esModuleInterop$/,
+      /^--allowJs$/,
+      /^--checkJs$/,
+      /^--noUnusedLocals$/,
+      /^--noUnusedParameters$/,
+      /^--target=[A-Za-z0-9]+$/,
+      /^--module=[A-Za-z0-9]+$/,
+      /^--moduleResolution=[A-Za-z0-9]+$/,
+      /^--jsx=[A-Za-z0-9-]+$/,
+      /^--lib=[A-Za-z0-9,]+$/,
+      /^--types=[A-Za-z0-9,@\/-]+$/,
+      /^--rootDir=.+$/,
+      /^--outDir=.+$/,
+    ],
+  },
+  python: {
+    options: [/^-u$/, /^-q$/, /^-W$/, /^-X$/, /^-m$/, /^--version$/],
+    // `-m` 只允许标准测试模块（防 `python -m http.server` 之类联网动作）。
+    subcommands: {
+      allow: [/^(pytest|unittest|compileall|py_compile|ruff|black|mypy|flake8)$/],
+    },
+  },
+  python3: {
+    options: [/^-u$/, /^-q$/, /^-W$/, /^-X$/, /^-m$/, /^--version$/],
+    subcommands: {
+      allow: [/^(pytest|unittest|compileall|py_compile|ruff|black|mypy|flake8)$/],
+    },
+  },
+  pytest: {
+    options: [
+      /^-(q|v|x|s|k|m|n|p|r|W)$/,
+      /^-(q[vx]*)$/,
+      /^-k$/, /^-m$/, /^-n$/,
+      /^--maxfail=\d+$/,
+      /^--tb=(long|short|line|native|no)$/,
+      /^--timeout=\d+$/,
+      /^--cov(=.*)?$/,
+      /^--junitxml=.+$/,
+      /^--durations=\d+$/,
+      /^--disable-warnings$/,
+      /^--no-header$/,
+      /^--rootdir=.+$/,
+      /^--import-mode=(prepend|append|importlib)$/,
+      /^--color=(yes|no|auto)$/,
+      /^--basetemp=.+$/,
+    ],
+    allowNoSubcommand: true, // pytest 本身即可执行
+  },
+  uv: {
+    options: [/^--version$/, /^-q$/, /^--python=.+$/, /^--with=.+$/, /^--no-sync$/, /^--offline$/],
+    subcommands: {
+      // 只读动作用 run / pip list|freeze|show / python 版本信息。
+      allow: [/^run$/, /^pip$/, /^tree$/, /^lock--check$/],
+      deny: [/^(add|remove|sync|install|uninstall|upgrade|publish|build|init|venv|tool)$/],
+    },
+  },
+  cargo: {
+    options: [/^--release$/, /^-q$/, /^--quiet$/, /^--offline$/, /^--all-targets$/, /^--features=.+$/, /^--no-default-features$/],
+    subcommands: { allow: [/^(test|check|build|clippy|fmt|run)$/] },
+  },
+  go: {
+    options: [/^-v$/, /^--?run=.+$/, /^-count=\d+$/, /^--?timeout=.+$/],
+    subcommands: { allow: [/^(test|build|vet|list)$/] },
+  },
+  dotnet: {
+    options: [/^--no-restore$/, /^--nologo$/, /^--verbosity=(quiet|minimal|normal)$/],
+    subcommands: { allow: [/^(test|build|check)$/] },
+  },
+  java: {
+    options: [/^-Xmx\d+[mMgG]$/, /^-Xms\d+[mMgG]$/, /^-D.+$/, /^-jar$/, /^--version$/],
+  },
+  npx: {
+    options: [/^--no-install$/, /^-y$/, /^--version$/],
+    subcommands: { allow: [/^(vitest|jest|tsc|eslint|prettier|tsx)$/] },
+  },
+  pnpm: {
+    options: [/^--silent$/, /^--offline$/, /^--frozen-lockfile$/],
+    subcommands: { allow: [/^(test|build|lint|exec|run)$/] },
+  },
+};
 
 /**
  * 敏感路径拒绝列表（借 clowder-ai workspace-security.ts:20-22）：
@@ -99,25 +259,63 @@ function assertSafeArgv(argv: string[]): void {
 }
 
 /**
- * 选项注入防护（借 clowder-ai catagent-tool-guard.ts:83-94 的
- * buildSafeCommand）：除固定形式 `node --check <file>` 外，拒绝一切
- * `-` 开头的参数——防止 `git -c core.hooksPath=…`、`node -e …` 之类
- * 由模型/候选数据驱动的选项注入。
+ * 选项与子命令注入防护（v2.4，借 clowder-ai buildSafeCommand 的分层思路）：
+ *
+ *  1. 全局拒绝表（GLOBAL_DENIED_OPTIONS）：`-c`/`-e`/`--config`/`--git-dir`/
+ *     `--exec-path`/`--upload-pack` 等可导致配置注入或任意代码执行的选项；
+ *  2. 每命令选项允许表：不在表内的 `-` 开头参数一律拒绝——保留 v2.3 的
+ *     「除固定形式外拒绝任何选项」安全姿态，同时放行真实执行评估必需的
+ *     常用选项（`pytest -q -x --maxfail=1`、`git diff --stat`、`tsc --noEmit`）；
+ *  3. 子命令允许/拒绝表：防 `uv add`、`cargo add`、`go get`、`git push`
+ *     等联网或改写远端的动作；
+ *  4. `--` 之后的参数视为位置参数（仍过 assertSafeArgv 的路径检查）。
  */
 function assertNoOptionInjection(command: string, argv: string[]): void {
-  const fixedNodeCheck =
-    command === "node" && argv.length >= 1 && argv[0] === "--check";
-  const fixedTscNoEmit =
-    command === "tsc" && argv.length >= 1 && argv[0] === "--noEmit";
-  if (fixedNodeCheck || fixedTscNoEmit) return;
+  const policy = COMMAND_POLICIES[command];
+  if (!policy) throw new Error(`sandbox: no option policy for command: ${command}`);
+
   let afterSeparator = false;
-  for (const arg of argv) {
+  let firstPositionalSeen = false;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
     if (arg === "--") {
       afterSeparator = true;
       continue;
     }
-    if (!afterSeparator && arg.startsWith("-")) {
-      throw new Error(`sandbox: option injection in argv: ${arg}`);
+    if (afterSeparator) {
+      firstPositionalSeen = true;
+      continue;
+    }
+    const isOption = arg.startsWith("-") && arg !== "-";
+    if (isOption) {
+      if (GLOBAL_DENIED_OPTIONS.some((re) => re.test(arg))) {
+        throw new Error(`sandbox: denied option in argv: ${arg}`);
+      }
+      if (policy.denies?.some((re) => re.test(arg))) {
+        throw new Error(`sandbox: denied option in argv: ${arg}`);
+      }
+      if (!policy.options.some((re) => re.test(arg))) {
+        throw new Error(
+          `sandbox: option not allowed for ${command}: ${arg}`,
+        );
+      }
+      continue;
+    }
+    // 第一个位置参数 = 子命令。
+    if (!firstPositionalSeen) {
+      firstPositionalSeen = true;
+      const sub = policy.subcommands;
+      if (sub) {
+        if (sub.deny?.some((re) => re.test(arg))) {
+          throw new Error(`sandbox: denied subcommand for ${command}: ${arg}`);
+        }
+        if (sub.allow && !sub.allow.some((re) => re.test(arg))) {
+          throw new Error(`sandbox: subcommand not allowed for ${command}: ${arg}`);
+        }
+      } else if (!policy.allowNoSubcommand && !policy.subcommands) {
+        // 无子命令策略且不声明可无子命令 → 保守放行（位置参数即文件路径）。
+        continue;
+      }
     }
   }
 }
@@ -194,6 +392,7 @@ export class SandboxRunner {
     sandboxDir: string,
     command: string,
     args: string[],
+    opts?: { timeoutMs?: number; env?: Readonly<Record<string, string>> },
   ): Promise<SandboxCommandResult> {
     if (!COMMAND_ALLOWLIST.has(command)) {
       return {
@@ -209,6 +408,7 @@ export class SandboxRunner {
     assertSafeArgv(args);
     assertNoOptionInjection(command, args);
     const startedAt = Date.now();
+    const timeoutMs = opts?.timeoutMs ?? this.config.timeoutMs;
     return await new Promise<SandboxCommandResult>((resolve) => {
       let stdout = "";
       let stderr = "";
@@ -220,13 +420,15 @@ export class SandboxRunner {
           PATH: process.env["PATH"] ?? "",
           SYSTEMROOT: process.env["SYSTEMROOT"] ?? "",
           // Windows 上 node 需要 SYSTEMROOT；其余一律不带。
+          // 执行型评估额外允许调用方声明的少量环境变量（如 PYTHONIOENCODING）。
+          ...(opts?.env ?? {}),
         },
         windowsHide: true,
       });
       const timer = setTimeout(() => {
         timedOut = true;
         child.kill("SIGKILL");
-      }, this.config.timeoutMs);
+      }, timeoutMs);
       const cap = (chunk: Buffer, current: string): string => {
         const next = current + chunk.toString("utf-8");
         return next.length > this.config.maxOutputBytes

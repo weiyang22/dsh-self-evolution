@@ -96,10 +96,17 @@ describe("MAP-Elites 分桶与岛分配", () => {
     expect(qualityBucket(-1)).toBe(0);
   });
 
-  it("featureCellOf = kind:bucket", () => {
+  it("featureCellOf 是多维网格键（kind:target:quality:cost:novelty）", () => {
     expect(featureCellOf({ kind: "skill", metrics: { quality: 0.8 } as VariantMetrics })).toBe(
-      "skill:3",
+      "skill:any:q3:c0:n0",
     );
+    expect(
+      featureCellOf({
+        kind: "skill",
+        target: "src/rsi/loop.ts",
+        metrics: { quality: 0.8, cost: 0.4, novelty: 0.5 } as VariantMetrics,
+      }),
+    ).toBe("skill:src/rsi:q3:c1:n2");
   });
 
   it("assignIsland 确定性且在范围内", () => {

@@ -54,11 +54,16 @@ import {
   sampleParent,
   sampleParentExcluding,
   selectPruneVictims,
+  selectTopK,
 } from "./archive.js";
+import { summarizeFailures, toFailureInsight } from "./taxonomy.js";
+import { ucb1Update, ucb1Select } from "./bandit.js";
+import type { ProposalStrategy } from "./bandit.js";
 import {
   applySearchReplaceDiff,
   buildDiagnosisPrompt,
   buildFixPrompt,
+  buildCrossoverPrompt,
   buildProposalPrompt,
   parseDiagnosis,
   parseProposals,
@@ -131,7 +136,7 @@ export interface RsiLoopDeps {
   /** 测试/自定义诊断覆盖（仅子代理两段式路径使用）。 */
   onDiagnose?: (prompt: string) => Promise<ProposalDiagnosis | null>;
   /** skill-only / approve / rollback 的 runtime + SKILL.md 写回回调。 */
-  onApplySkill?: (name: string, content: string) => Promise<boolean>;
+  onApplySkill?: (name: string, content: string, experimentId?: string) => Promise<boolean>;
   /** 可选：embedding 语义相似度（用于 novelty 灰区预筛）。 */
   semanticSimilarity?: (a: string, b: string) => Promise<number | null>;
   /** 可选：LLM novelty 仲裁（返回 null 表示不可用 → 宁放勿杀）。 */
@@ -142,6 +147,19 @@ export interface RsiLoopDeps {
   judgeFactory?: (agent?: Agent) => ((q: string, g: string) => Promise<number | null>) | undefined;
   /** 写回/回滚后的钩子（刷新召回索引、触发 G2 复评）。 */
   onAfterApply?: (name: string, agent?: Agent) => Promise<void>;
+  /**
+   * v2.4：code 变体的真实执行评估（Shadow Workspace）。
+   * 提供时 `kind === "code"` 的变体走客观执行打分（scoringMode:"execution"），
+   * 不再依赖 LLM 读代码猜分数；返回 null 时自动回退到 LLM/检索判分。
+   */
+  codeEval?: {
+    run: (input: {
+      target: string;
+      payload: string;
+      parentPayload?: string;
+      workspaceRoot?: string;
+    }) => Promise<{ score: number; parentScore: number; ok: boolean; detail: string } | null>;
+  };
 }
 
 /** 单次 tick / approve / rollback 的会话上下文（来自命令或工具调用）。 */
@@ -252,9 +270,18 @@ export class RSILoop {
     let parentSkill = this.skillFromVariant(parent);
 
     const tasks = await this.loadTasks(tasksFile);
-    const onlineSkills = (await this.deps.store.listSkills({ limit: 0 }))
+    const onlineSkills = (await this.deps.store.listSkills({ limit: 0, ...(experimentId ? { experimentId } : {}) }))
       .filter((s) => (s.evalStatus ?? "verified") === "verified")
       .map((s) => ({ name: s.name, description: s.description }));
+
+    // v2.4 轨迹反思：把最近失败的类目汇总成结构化信号（而非一句自由文本）。
+    const failureSummary = summarizeFailures(
+      rejected.slice(0, 8).map((v) => ({
+        level: v.evalReport.level,
+        reason: v.evalReport.reason ?? "",
+        metrics: v.evalReport.metrics,
+      })),
+    );
 
     const buildCtx = (p: EvolutionVariant | null): ProposalContext => ({
       parent: p,
@@ -265,21 +292,49 @@ export class RSILoop {
       stagnated,
       fixMode,
       fixTarget,
+      failureSummary,
     });
 
-    // ── 2. propose（DGM 两段式 / FIX 提示）──
+    // ── 2. propose（策略 bandit：两段式 / 直出 / crossover；FIX 模式强制）──
     let ctx = buildCtx(parent);
     let proposals: RsiProposal[] = [];
     let proposalChars = 0;
+    // v2.4：UCB1 在多策略之间做探索-利用；crossover 需要两个已通过变体。
+    const passedVariants = variants.filter((v) => v.evalReport.passed === true);
+    const arms: ProposalStrategy[] = ["diagnose", "direct"];
+    if (passedVariants.length >= 2) arms.push("crossover");
+    const strategy: ProposalStrategy | "fix" = fixMode
+      ? "fix"
+      : ucb1Select(state.bandit ?? {}, arms, this.rng);
+    let crossoverA: EvolutionVariant | null = null;
+    let crossoverB: EvolutionVariant | null = null;
+    if (strategy === "crossover") {
+      crossoverA = selectTopK(passedVariants, 1)[0] ?? null;
+      const others = passedVariants.filter((v) => v.variantId !== crossoverA?.variantId);
+      crossoverB = selectTopK(others, 1)[0] ?? null;
+      if (!crossoverA || !crossoverB) {
+        crossoverA = null;
+        crossoverB = null;
+      }
+    }
     if (this.deps.onPropose) {
-      const prompt = fixMode && fixTarget
-        ? buildFixPrompt(ctx, fixTarget)
-        : buildProposalPrompt(ctx);
+      const prompt =
+        strategy === "fix" && fixTarget
+          ? buildFixPrompt(ctx, fixTarget)
+          : strategy === "crossover" && crossoverA && crossoverB
+            ? buildCrossoverPrompt(ctx, crossoverA, crossoverB)
+            : buildProposalPrompt(ctx);
       proposals = await this.deps.onPropose(prompt);
       proposalChars = prompt.length;
     } else if (this.deps.subagents && agent) {
       const activeAgent = agent;
-      const generated = await this.proposeViaSubagent(ctx, activeAgent);
+      const generated = await this.proposeViaSubagent(
+        ctx,
+        activeAgent,
+        strategy,
+        crossoverA,
+        crossoverB,
+      );
       proposals = generated.proposals;
       proposalChars = generated.chars;
     } else {
@@ -308,6 +363,7 @@ export class RSILoop {
             fullEvalThreshold,
             workspaceRoot,
             this.deps.judgeFactory?.(agent),
+            experimentId,
           );
           if (result.duplicate && attempt + 1 < maxAttempts) {
             // ShinkaEvolve rejection sampling：换父代与灵感重新生成。
@@ -366,12 +422,20 @@ export class RSILoop {
       limit: 0,
       ...(experimentId ? { experimentId } : {}),
     });
+    // v2.4：bandit 奖励 = 本轮是否产出通过变体 × 其 quality（无通过 = 0）。
+    const tickReward = Math.max(
+      0,
+      ...archived.map((v) => (v.evalReport.passed ? v.metrics.quality : 0)),
+    );
+    const banditNext = ucb1Update(state.bandit ?? {}, strategy, tickReward);
+
     const elites = computeCellElites(allBeforeMaintain);
     const best = bestPassedVariant(allBeforeMaintain);
     const state2: RsiLoopState = {
       generation: nextGeneration,
       totalTicks: state.totalTicks + 1,
       lastTickAt: new Date().toISOString(),
+      bandit: banditNext,
       elites,
       ...(best
         ? { bestVariantId: best.variantId, bestQuality: best.metrics.quality }
@@ -488,11 +552,24 @@ export class RSILoop {
   private async proposeViaSubagent(
     ctx: ProposalContext,
     agent: Agent,
+    strategy: ProposalStrategy | "fix" = "diagnose",
+    crossoverA: EvolutionVariant | null = null,
+    crossoverB: EvolutionVariant | null = null,
   ): Promise<{ proposals: RsiProposal[]; chars: number }> {
-    if (ctx.fixMode && ctx.fixTarget) {
+    if (strategy === "fix" && ctx.fixTarget) {
       const fixPrompt = buildFixPrompt(ctx, ctx.fixTarget);
       const res = await this.runSubagent(fixPrompt, "evolution-rsi-fix", agent);
       return { proposals: parseProposals(res.text), chars: fixPrompt.length + res.text.length };
+    }
+    if (strategy === "crossover" && crossoverA && crossoverB) {
+      const crossPrompt = buildCrossoverPrompt(ctx, crossoverA, crossoverB);
+      const res = await this.runSubagent(crossPrompt, "evolution-rsi-crossover", agent);
+      return { proposals: parseProposals(res.text), chars: crossPrompt.length + res.text.length };
+    }
+    if (strategy === "direct") {
+      const directPrompt = buildProposalPrompt(ctx);
+      const res = await this.runSubagent(directPrompt, "evolution-rsi-direct", agent);
+      return { proposals: parseProposals(res.text), chars: directPrompt.length + res.text.length };
     }
     let diagnosis: ProposalDiagnosis | null = null;
     let chars = 0;
@@ -556,6 +633,7 @@ export class RSILoop {
     fullEvalThreshold: number,
     workspaceRoot?: string,
     judge?: (q: string, g: string) => Promise<number | null>,
+    experimentId?: string,
   ): Promise<{ duplicate: boolean; variant: EvolutionVariant | null }> {
     const cfg = { ...DEFAULT_RSI_CONFIG, ...this.deps.config };
     const check = validateProposal(proposal);
@@ -602,6 +680,9 @@ export class RSILoop {
       proposalChars,
       fullEvalThreshold,
       ...(judge ? { judge } : {}),
+      ...(experimentId ? { experimentId } : {}),
+      ...(workspaceRoot ? { workspaceRoot } : {}),
+      ...(this.deps.codeEval ? { codeEval: this.deps.codeEval } : {}),
     };
     const outcome = await this.deps.evaluator.evaluate(input);
     const novelty = noveltyOf(materialized, archive);
@@ -626,6 +707,7 @@ export class RSILoop {
       ),
       featureCell: featureCellOf({
         kind: proposal.kind,
+        target: proposal.target,
         metrics: { quality: outcome.quality, novelty, cost: outcome.cost },
       }),
       evalReport: outcome.report,
@@ -646,6 +728,15 @@ export class RSILoop {
       artifact: {
         failedTaskIds,
         errorSummary: redactSecrets(outcome.report.reason).slice(0, 2000),
+        ...(passed
+          ? {}
+          : {
+              failure: toFailureInsight({
+                level: outcome.report.level,
+                reason: outcome.report.reason,
+                metrics: outcome.report.metrics,
+              }),
+            }),
       },
       ...(parent ? { parentId: parent.variantId } : {}),
       generation: (parent?.generation ?? 0) + 1,
@@ -700,7 +791,10 @@ export class RSILoop {
    *  5. 全部成功落 done + variant(applied, snapshotBefore, appliedAt)。
    */
   private async applySkillVariant(variant: EvolutionVariant): Promise<boolean> {
-    const all = await this.deps.store.listSkills({ limit: 0 });
+    const all = await this.deps.store.listSkills({
+      limit: 0,
+      ...(variant.experimentId ? { experimentId: variant.experimentId } : {}),
+    });
     const target = all.find((s) => s.name === variant.target);
     if (!target) {
       this.log(`cannot apply ${variant.variantId}: skill not found: ${variant.target}`);
@@ -743,7 +837,11 @@ export class RSILoop {
         evalStatus: "pending-eval",
       });
       const ok = this.deps.onApplySkill
-        ? await this.deps.onApplySkill(target.name, variant.payload)
+        ? await this.deps.onApplySkill(
+            target.name,
+            variant.payload,
+            variant.experimentId,
+          )
         : true;
       if (!ok) {
         await this.deps.store.putRsiLedger({
@@ -832,7 +930,11 @@ export class RSILoop {
       evalStatus: "verified",
     });
     const ok = this.deps.onApplySkill
-      ? await this.deps.onApplySkill(variant.target, variant.snapshotBefore)
+      ? await this.deps.onApplySkill(
+          variant.target,
+          variant.snapshotBefore,
+          variant.experimentId,
+        )
       : true;
     if (!ok) {
       await this.deps.store.putRsiLedger({

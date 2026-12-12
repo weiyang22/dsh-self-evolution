@@ -77,6 +77,7 @@ import { DOMAIN_VERSION } from "./types.js";
 import { RSILoop } from "./rsi/loop.js";
 import { CascadeEvaluator } from "./rsi/evaluator.js";
 import { SandboxRunner } from "./rsi/sandbox.js";
+import { WorkspaceExecutor } from "./rsi/executor.js";
 
 export const name = "self-evolution";
 
@@ -270,6 +271,20 @@ const Config = z.object({
   rsiHeldoutRatio: z.number().min(0).max(0.5).default(0.3),
   /** 岛间迁移间隔（每 N 代一次；0 = 关闭迁移）。默认 10。 */
   rsiMigrationInterval: z.number().min(0).default(10),
+  /**
+   * v2.4：是否启用 code 变体的**真实执行评估**（Shadow Workspace）。
+   * 默认 false —— 该能力会在一次性副本中真实运行模型生成的代码，
+   * 进程权限与宿主用户相同，需运维显式开启（不可信来源请用容器隔离）。
+   */
+  rsiExecEnabled: z.boolean().default(false),
+  /** 执行评估的验证命令（如 "pytest"）；空则回退 LLM 判分。 */
+  rsiExecCommand: z.string().default(""),
+  /** 验证命令参数（如 ["-q", "--maxfail=1"]）。 */
+  rsiExecArgs: z.array(z.string()).default([]),
+  /** 触发执行评估的文件扩展名（如 [".py"]）；空 = 所有 code 变体。 */
+  rsiExecExtensions: z.array(z.string()).default([]),
+  /** 单次执行超时（毫秒）。默认 120000。 */
+  rsiExecTimeoutMs: z.number().min(1000).default(120000),
 });
 
 /**
@@ -323,6 +338,12 @@ export interface SelfEvolutionConfig {
   rsiRequireImprovement: boolean;
   rsiHeldoutRatio: number;
   rsiMigrationInterval: number;
+  /** v2.4：code 变体真实执行评估（Shadow Workspace）。 */
+  rsiExecEnabled: boolean;
+  rsiExecCommand: string;
+  rsiExecArgs: string[];
+  rsiExecExtensions: string[];
+  rsiExecTimeoutMs: number;
 }
 /** Model guidance that keeps evolution features behind natural-language use. */
 export const EVOLUTION_USAGE_GUIDANCE = [
@@ -564,21 +585,58 @@ export function apply(
   // 两段式诊断与动态门槛借 DGM；rejection sampling / FIX 模式借
   // ShinkaEvolve；沙箱隔离、写前账本与隔离区借 clowder-ai。
   const rsiSandbox = new SandboxRunner();
+  /**
+   * v2.4 真实执行评估器（默认关闭）：把 code 变体放进一次性影子工作区里
+   * 跑项目声明的验证命令，用退出码/测试通过率给客观分，与父代同流程对比。
+   * 未配置命令时返回 null，评估器自动回退 LLM/检索判分。
+   */
+  const rsiExecSpec =
+    config.rsiExecEnabled && config.rsiExecCommand.trim()
+      ? {
+          command: config.rsiExecCommand.trim(),
+          args: [...config.rsiExecArgs],
+          timeoutMs: config.rsiExecTimeoutMs,
+        }
+      : null;
+  const rsiExecutor = rsiExecSpec
+    ? new WorkspaceExecutor(rsiSandbox, {
+        commands: Object.fromEntries(
+          config.rsiExecExtensions.map((ext) => [
+            ext.startsWith(".") ? ext.toLowerCase() : `.${ext.toLowerCase()}`,
+            rsiExecSpec,
+          ]),
+        ),
+        ...(config.rsiExecExtensions.length === 0 ? { defaultCommand: rsiExecSpec } : {}),
+      })
+    : null;
   const rsiController = new AbortController();
   let rsiLoop: RSILoop | undefined;
   if (config.rsiEnabled) {
     const rsiSubagents = ctx.get("subagents");
-    // 任务集惰性缓存：首次 evaluate 时才读盘（per-scope 优先，全局回退），
-    // 彻底消除启动异步 push 的竞态；L2/L3 由 evaluator 确定性切分。
-    let rsiTasksCache: Promise<EvalTask[]> | undefined;
-    const loadRsiTasks = (): Promise<EvalTask[]> => {
-      rsiTasksCache ??= loadEvalTasksIfExists(defaultEvalTasksPath(config.storageRoot)).catch(
-        (err: unknown) => {
+    // 任务集惰性缓存（按 experimentId 分键）：per-scope 优先
+    // `<root>/eval/<experimentId>/tasks.v1.jsonl`，缺失才回退全局文件。
+    // 修复 v2.3 硬编码只读全局文件导致多项目/多竞赛隔离下看不到专属任务集的 Bug。
+    const rsiTasksCache = new Map<string, Promise<EvalTask[]>>();
+    const loadRsiTasks = (experimentId?: string): Promise<EvalTask[]> => {
+      const key = experimentId ?? "";
+      let p = rsiTasksCache.get(key);
+      if (!p) {
+        const scoped = experimentId
+          ? scopedEvalTasksPath(config.storageRoot, experimentId)
+          : null;
+        p = (async () => {
+          if (scoped) {
+            const scopedTasks = await loadEvalTasksIfExists(scoped);
+            if (scopedTasks.length > 0) return scopedTasks;
+          }
+          return loadEvalTasksIfExists(defaultEvalTasksPath(config.storageRoot));
+        })().catch((err: unknown) => {
           ctx.logger.warn(`[self-evolution] rsi task load failed: ${(err as Error).message}`);
-          return [];
-        },
-      );
-      return rsiTasksCache;
+          return [] as EvalTask[];
+        });
+        rsiTasksCache.set(key, p);
+      }
+      return p;
     };
     const skillsSeam = ctx.get("skills") as
       | {
@@ -600,12 +658,18 @@ export function apply(
       sandbox: rsiSandbox,
       evaluator: new CascadeEvaluator(
         {
-          // 全量竞争池：全部 facts + 全部在线 skills（同名替换为候选），
-          // 修复旧版只索引单个 override 导致 baseline 恒 0 的缺陷。
-          buildIndex: async (overrides) => {
+          // 全量竞争池（**按实验作用域过滤**，修复 v2.3 跨工作区 skill 污染）：
+          // 同一工作区的 facts + 在线 skills（同名替换为候选）参与竞争。
+          buildIndex: async (overrides, experimentId) => {
             const [facts, skills] = await Promise.all([
-              store.listFacts({ limit: 0 }),
-              store.listSkills({ limit: 0 }),
+              store.listFacts({
+                limit: 0,
+                ...(experimentId ? { experimentId } : {}),
+              }),
+              store.listSkills({
+                limit: 0,
+                ...(experimentId ? { experimentId } : {}),
+              }),
             ]);
             const overrideMap = new Map(overrides.map((o) => [o.name, o.content]));
             const merged = skills.map((s) =>
@@ -659,6 +723,7 @@ export function apply(
         migrationInterval: config.rsiMigrationInterval,
       },
       ...(rsiSubagents ? { subagents: rsiSubagents } : {}),
+      ...(rsiExecutor ? { codeEval: { run: (input: Parameters<WorkspaceExecutor["run"]>[0]) => rsiExecutor.run(input) } } : {}),
       signal: rsiController.signal,
       judgeFactory: (agent) =>
         agent && rsiSubagents
@@ -673,10 +738,14 @@ export function apply(
                 guidance,
               )
           : undefined,
-      onApplySkill: async (name) => {
+      onApplySkill: async (name, _content, experimentId) => {
         // 写回通道：store 记录是权威（loop 已 updateSkillContent）。
         // 这里先 dispose 旧 runtime 注册（防重名泄漏），再注册新版 + 覆盖 SKILL.md。
-        const all = await store.listSkills({ limit: 0 });
+        // 按 experimentId 定位同名 skill（防跨工作区同名 skill 误写）。
+        const all = await store.listSkills({
+          limit: 0,
+          ...(experimentId ? { experimentId } : {}),
+        });
         const skill = all.find((s) => s.name === name);
         if (!skill) return false;
         await skillRegistry.retire(skill.skillId, skill.name);
@@ -722,8 +791,7 @@ export function apply(
         // 自动入队 G2 复评，形成「RSI 写回 → G2 复验 → 可见性收敛」闭环。
         const skills = await store.listSkills({ limit: 0 });
         const updated = skills.find((s) => s.name === name);
-        if (!updated) return;
-        const [facts, allSkills] = await Promise.all([
+        if (!updated) return;        const [facts, allSkills] = await Promise.all([
           store.listFacts({ limit: 0 }),
           store.listSkills({ limit: 0 }),
         ]);
