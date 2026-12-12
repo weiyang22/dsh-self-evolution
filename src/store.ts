@@ -41,6 +41,7 @@ import type {
   EvolutionSkill,
   EvolutionVariant,
   OutcomeRecord,
+  RsiLoopState,
   RsiRunRecord,
   SkillEvalStatus,
   SkillUtility,
@@ -998,6 +999,14 @@ export class EvolutionStore {
     experimentId?: string;
     variantId?: string;
     createdAt?: string;
+    publicMetrics?: Record<string, number>;
+    privateMetrics?: Record<string, number>;
+    artifact?: { failedTaskIds: string[]; errorSummary?: string };
+    snapshotBefore?: string;
+    descriptionBefore?: string;
+    appliedAt?: string;
+    migrant?: boolean;
+    inspirationIds?: string[];
   }): Promise<EvolutionVariant> {
     const variantId = input.variantId ?? `var_${randomUUID().slice(0, 12)}`;
     assertSafeId(variantId);
@@ -1016,6 +1025,14 @@ export class EvolutionStore {
       islandId: input.islandId,
       featureCell: input.featureCell,
       evalReport: input.evalReport,
+      ...(input.publicMetrics ? { publicMetrics: input.publicMetrics } : {}),
+      ...(input.privateMetrics ? { privateMetrics: input.privateMetrics } : {}),
+      ...(input.artifact ? { artifact: input.artifact } : {}),
+      ...(input.snapshotBefore !== undefined ? { snapshotBefore: input.snapshotBefore } : {}),
+      ...(input.descriptionBefore !== undefined ? { descriptionBefore: input.descriptionBefore } : {}),
+      ...(input.appliedAt ? { appliedAt: input.appliedAt } : {}),
+      ...(input.migrant ? { migrant: true } : {}),
+      ...(input.inspirationIds?.length ? { inspirationIds: [...input.inspirationIds] } : {}),
       schemaVersion: SCHEMA_VERSIONS.variant,
       contentHash: "",
       source: input.source,
@@ -1081,11 +1098,23 @@ export class EvolutionStore {
   async updateVariantStatus(
     variantId: string,
     status: EvolutionVariant["status"],
+    patch: Partial<
+      Pick<
+        EvolutionVariant,
+        | "snapshotBefore"
+        | "descriptionBefore"
+        | "appliedAt"
+        | "publicMetrics"
+        | "privateMetrics"
+        | "artifact"
+        | "inspirationIds"
+      >
+    > = {},
   ): Promise<EvolutionVariant> {
     assertSafeId(variantId);
     const existing = await this.getVariant(variantId);
     if (!existing) throw new Error(`variant ${variantId} not found`);
-    const updated: EvolutionVariant = { ...existing, status };
+    const updated: EvolutionVariant = { ...existing, ...patch, status };
     updated.contentHash = contentHash(variantPayloadForHash(updated));
     await this.atomicWrite(`variants/${variantId}.json`, updated);
     await this.appendAudit({
@@ -1114,7 +1143,13 @@ export class EvolutionStore {
   /** v0.5.0 · skill-only 应用模式：把验证通过的候选内容写回既有 skill。 */
   async updateSkillContent(
     name: string,
-    next: { content: string; description?: string; source?: string },
+    next: {
+      content: string;
+      description?: string;
+      source?: string;
+      /** 写回后重置为 pending-eval 以触发 G2 复评；回滚时恢复 verified。 */
+      evalStatus?: SkillEvalStatus;
+    },
   ): Promise<EvolutionSkill> {
     const all = await this.listSkills({ limit: 0 });
     const target = all.find((s) => s.name === name);
@@ -1124,6 +1159,7 @@ export class EvolutionStore {
       content: next.content,
       ...(next.description !== undefined ? { description: next.description } : {}),
       ...(next.source ? { source: next.source } : {}),
+      ...(next.evalStatus ? { evalStatus: next.evalStatus } : {}),
     });
     await this.appendAudit({
       eventType: "evolution.skill.evaluated",
@@ -1143,25 +1179,60 @@ export class EvolutionStore {
   }
 
   /** 读取/写入 RSI 循环状态（单文件，原子写）。 */
-  async getRsiState(): Promise<{
-    generation: number;
-    totalTicks: number;
-    lastTickAt?: string;
-  }> {
-    const rec = await readJsonOrNull<{
-      generation: number;
-      totalTicks: number;
-      lastTickAt?: string;
-    }>(path.join(this.rootDir, "rsi", "state.json"));
-    return rec ?? { generation: 0, totalTicks: 0 };
+  async getRsiState(): Promise<RsiLoopState> {
+    const rec = await readJsonOrNull<RsiLoopState>(
+      path.join(this.rootDir, "rsi", "state.json"),
+    );
+    return rec ?? { generation: 0, totalTicks: 0, elites: {} };
   }
 
-  async putRsiState(state: {
-    generation: number;
-    totalTicks: number;
-    lastTickAt?: string;
-  }): Promise<void> {
+  async putRsiState(state: RsiLoopState): Promise<void> {
     await this.atomicWrite("rsi/state.json", state);
+  }
+
+  /**
+   * clowder 写前账本（write-ahead ledger）：自动写回前先落 pending，
+   * 完成后落 done/aborted/rolled-back。崩溃恢复与人工审计可据此重放。
+   */
+  async putRsiLedger(entry: {
+    id: string;
+    action: "apply-skill" | "rollback-skill";
+    target: string;
+    variantId: string;
+    status: "pending" | "done" | "aborted" | "rolled-back";
+    detail?: string;
+    updatedAt: string;
+  }): Promise<void> {
+    assertSafeId(entry.id);
+    await this.atomicWrite(`rsi/ledger/${entry.id}.json`, entry);
+  }
+
+  async getRsiLedger(
+    id: string,
+  ): Promise<{
+    id: string;
+    action: "apply-skill" | "rollback-skill";
+    target: string;
+    variantId: string;
+    status: "pending" | "done" | "aborted" | "rolled-back";
+    detail?: string;
+    updatedAt: string;
+  } | null> {
+    assertSafeId(id);
+    return readJsonOrNull(path.join(this.rootDir, "rsi", "ledger", `${id}.json`));
+  }
+
+  /** clowder 隔离区：写回/回滚前把旧版本快照存入可恢复区（永不自动硬删）。 */
+  async putRsiQuarantine(snapshot: {
+    id: string;
+    skillName: string;
+    content: string;
+    description: string;
+    savedAt: string;
+    reason: string;
+  }): Promise<void> {
+    assertSafeId(snapshot.id);
+    await this.atomicWrite(`rsi/quarantine/${snapshot.id}.json`, snapshot);
   }
 
   async putRsiRun(run: RsiRunRecord): Promise<void> {
@@ -1210,6 +1281,7 @@ export class EvolutionStore {
 
   private async atomicWrite(relPath: string, value: unknown): Promise<void> {
     const target = path.join(this.rootDir, relPath);
+    await mkdir(path.dirname(target), { recursive: true });
     const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`;
     await writeFile(tmp, stableStringify(value), {
       encoding: "utf8",
@@ -1246,6 +1318,14 @@ function variantPayloadForHash(v: EvolutionVariant): unknown {
     islandId: v.islandId,
     featureCell: v.featureCell,
     evalReport: v.evalReport,
+    publicMetrics: v.publicMetrics,
+    privateMetrics: v.privateMetrics,
+    artifact: v.artifact,
+    snapshotBefore: v.snapshotBefore,
+    descriptionBefore: v.descriptionBefore,
+    appliedAt: v.appliedAt,
+    migrant: v.migrant,
+    inspirationIds: v.inspirationIds,
     schemaVersion: v.schemaVersion,
     source: v.source,
     sourceUri: v.sourceUri,

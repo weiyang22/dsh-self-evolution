@@ -1,6 +1,6 @@
 {
   "name": "dsh-self-evolution",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "Evidence-driven, human-gated self-evolution plugin for DeepSeek Harness (DSH). Implements the evidence protocol (content_hash, schema_version, evidence_refs, protected_paths) on DSH's cordis ctx.",
   "type": "module",
   "main": "./lib/types/index.js",

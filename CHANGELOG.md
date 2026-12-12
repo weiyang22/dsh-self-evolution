@@ -2,6 +2,75 @@
 
 本项目的所有重要变更记录在此文件中。
 
+## 2.3.0 (2026-12-13) · Owner Review 全量修复与进化搜索质变
+
+依据 `reports/owner-review-v2.2.0.md` 一次性完成 P0（评估效度与写回安全）、
+P1（闭环契约）与 P2（进化搜索质变）修复，不拆分小版本。测试规模从
+35 文件 / 305 用例扩展到 **38 文件 / 327 用例**（`pnpm check` 全绿）。
+
+### P0 · 评估效度与写回安全修复
+
+- **L2/L3 数据泄漏修复**：新增 `splitTasksDeterministic`（FNV-1a 按任务 id
+  确定性切分，默认 30% 独立 held-out，0/1 任务不伪造回归）；任务集改为
+  首次评估时惰性加载（per-scope 优先），消除启动异步 push 竞态。
+- **评估从「名字检索」升级为「内容效用」**：接入 G2 `judgeSkillUsefulness`
+  （LLM 阅读候选与父代全文逐题对比，种子对比无候选基线）；判分不可用时
+  整体回退检索评分，且 `buildIndex` 现在索引**全量 facts + 在线 skills**
+  （同名替换），修复旧版只索引单个 override 导致 `baselineScore` 恒 0。
+- **父代基线漂移修复**：父代 skill 快照直接由 `parent.payload` 构造，
+  不再错用已被覆盖的在线版本。
+- **TypeScript 冒烟修复**：`SandboxRunner.typecheckCandidate` 用 Node 内置
+  `stripTypeScriptTypes`（strip → transform 兜底）进程内擦除类型后跑
+  `node --check`；unified diff 走结构校验；`tsc --noEmit` 固定形式纳入
+  白名单，工具描述与实际能力对齐。
+- **写回安全（clowder 写前账本 + 隔离区）**：
+  - 写回前快照旧版 `content`/`description` 到 `rsi/quarantine/`，写前落
+    `rsi/ledger/`（`pending → done / aborted / rolled-back`）；
+  - 同步 frontmatter `description`，并重置 `evalStatus: "pending-eval"`，
+    通过 `onAfterApply` 自动刷新召回索引并入队 **G2 复评**；
+  - `onApplySkill` 返回 `false` 或 frontmatter `name` 与 target 不符时
+    **不标 applied**（保持 `accepted`，账本落 `aborted`）；
+  - 新增 `/evolution rsi rollback <id>` 一键还原写回前版本；
+  - 修复 `atomicWrite` 不自动创建父目录导致新子目录写入 `ENOENT` 的问题。
+
+### P1 · 闭环契约补齐
+
+- **supervised 模式落地**：`/evolution rsi approve <id>` 人工批准后写回；
+  `/evolution rsi tick [n]` 支持连续跑 1–20 代。
+- **真实 cost 轴**：由 LLM 判分调用次数、处理字符量、沙箱执行次数与耗时
+  归一化到 0–1，替代旧版恒为 1 的 `level / 3`。
+- **并发与幂等**：`tick()` 串行互斥锁（并发不丢代数）+ UUID 后缀唯一 runId。
+- **修剪死锁修复**：`selectPruneVictims` 硬保护 `applied` 与 `bestVariantId`，
+  软保护 cell 精英与谱系父代，保证档案不超硬上限；清理 `void byId` 死代码。
+- **停滞接入策略**：`isStagnated` 为真时切换 `objectiveFor` 为强制结构性
+  探索 / 跨灵感组合，不再空转。
+
+### P2 · 进化搜索质变（DGM / OpenEvolve / ShinkaEvolve）
+
+- **DGM 两段式提案**：`buildDiagnosisPrompt`（诊断失败任务与根因）→
+  `buildProposalPrompt`（生成修改）；动态全量评测门槛（第二高分，下限 0.4）
+  未达时跳过昂贵 L3 判分。
+- **OpenEvolve 算子与侧信道**：SEARCH/REPLACE 局部 diff 变异（唯一精确匹配、
+  顺序应用、`EVOLVE-BLOCK` 外只读强制回滚）；artifacts 记录失败任务与
+  `redactSecrets` 脱敏错误摘要并回灌下轮 prompt；public/private 指标分离
+  （不向 LLM 暴露 held-out 细节与精确私有分）。
+- **真 MAP-Elites 与岛迁移**：`computeCellElites` 同格竞争（passed 变体按
+  quality/cost/时间占位）、`bestPassedVariant` 绝对最优追踪、`planIslandMigration`
+  每 10 代环状复制精英到相邻岛（`migrant` 标记）；岛分配改为 `kind|target`
+  稳定哈希，修复跨代跳岛。
+- **ShinkaEvolve 样本效率**：novelty 门禁拒绝后**排斥父代重采样**（≤3 次，
+  父代耗尽回退种子提案）；语义灰区（默认余弦 ≥0.92）交 LLM `noveltyJudge`
+  仲裁（解析失败宁放勿杀）；档案全失败或停滞时进入 **FIX 模式**（携带失败
+  变体 + 错误输出 + 祖先链定向修复）；灵感按质量**升序**注入（利用近因偏好）。
+
+### 附带修复
+
+- **`g2-llm-judge.ts`**：真实 DSH `SubagentRuntime` 只有 `startActivation`，
+  旧版调用不存在的 `subagents.start` 导致生产环境 G2 LLM 判分**永远静默
+  回退检索评分**。现同时支持 `startActivation` 与 `start`，G2 与 RSI 的
+  LLM 内容判分在生产环境真正生效。
+- 新增 `src/rsi/types.ts` 统一契约出口，消除文档结构漂移。
+
 ## 2.2.0 (2026-12-12) · RSI 进化循环
 
 从「蒸馏器」到「RSI 系统」：在既有证据驱动记忆 + skill 晋升 + G2 评测之上，

@@ -18,7 +18,7 @@
 import { stableStringify } from "./security.js";
 import type { EvolutionStore } from "./store.js";
 import type { Promoter } from "./promoter.js";
-import type { RSILoop } from "./rsi/loop.js";
+import type { RSILoop, RsiSessionContext } from "./rsi/loop.js";
 
 export interface CommandDeps {
   store: EvolutionStore;
@@ -26,6 +26,8 @@ export interface CommandDeps {
   defaultExperimentId?: string;
   /** v2.2 RSI 循环。undefined = RSI 未启用（rsi 子命令报错）。 */
   rsiLoop?: RSILoop;
+  /** 当前命令会话上下文（供 RSI 子代理提案/判分与按工作区隔离）。 */
+  rsiSession?: RsiSessionContext;
 }
 
 export interface CommandResult {
@@ -141,7 +143,7 @@ const handlers: Record<string, Handler> = {
         "/evolution list <kind>       — facts | skills | modifications | audit",
         "/evolution review [N]        — suggest promotion clusters",
         "/evolution forget <fact_id>   — tombstone a fact",
-        "/evolution rsi <status|tick|pareto|lineage> — RSI 进化循环",
+        "/evolution rsi <status|tick [n]|approve <id>|rollback <id>|pareto|lineage <id>> — RSI 进化循环",
         "/evolution archive <variants|runs> [N] — 变异档案 / tick 运行记录",
         "/evolution help               — this message",
       ].join("\n"),
@@ -152,7 +154,7 @@ const handlers: Record<string, Handler> = {
   async rsi([action, arg]) {
     const deps = (this as unknown as { deps: CommandDeps }).deps;
     if (!deps.rsiLoop) {
-      return err("rsi loop is not enabled (set evolution.rsi.enabled: true)");
+      return err("rsi loop is not enabled (set rsiEnabled: true)");
     }
     const a = action ?? "status";
     if (a === "status") {
@@ -161,8 +163,30 @@ const handlers: Record<string, Handler> = {
       return ok(stableStringify({ state, recentRuns: runs }));
     }
     if (a === "tick") {
-      const result = await deps.rsiLoop.tick();
-      return ok(stableStringify(result));
+      const n = Math.max(1, Math.min(parseInt(arg ?? "1", 10) || 1, 20));
+      const results = [];
+      for (let i = 0; i < n; i++) {
+        results.push(await deps.rsiLoop.tick(undefined, deps.rsiSession));
+      }
+      return ok(stableStringify(n === 1 ? results[0] : { ticks: results }));
+    }
+    if (a === "approve") {
+      if (!arg) return err("usage: /evolution rsi approve <variant_id>");
+      try {
+        const updated = await deps.rsiLoop.approve(arg, deps.rsiSession?.agent);
+        return ok(stableStringify(updated));
+      } catch (e) {
+        return err((e as Error).message);
+      }
+    }
+    if (a === "rollback") {
+      if (!arg) return err("usage: /evolution rsi rollback <variant_id>");
+      try {
+        const updated = await deps.rsiLoop.rollback(arg, deps.rsiSession?.agent);
+        return ok(stableStringify(updated));
+      } catch (e) {
+        return err((e as Error).message);
+      }
     }
     if (a === "pareto") {
       return ok(stableStringify(await deps.rsiLoop.pareto()));
@@ -171,7 +195,7 @@ const handlers: Record<string, Handler> = {
       if (!arg) return err("usage: /evolution rsi lineage <variant_id>");
       return ok(stableStringify(await deps.rsiLoop.lineage(arg)));
     }
-    return err("usage: /evolution rsi <status|tick|pareto|lineage [variant_id]>");
+    return err("usage: /evolution rsi <status|tick [n]|approve <id>|rollback <id>|pareto|lineage <id>>");
   },
 
   async archive([kind, nStr]) {
@@ -208,7 +232,7 @@ export const commandHelpText = [
   "/evolution list <kind>       — facts | skills | modifications | audit",
   "/evolution review [N]        — suggest promotion clusters",
   "/evolution forget <fact_id>   — tombstone a fact",
-  "/evolution rsi <status|tick|pareto|lineage> — RSI 进化循环",
+  "/evolution rsi <status|tick [n]|approve <id>|rollback <id>|pareto|lineage <id>> — RSI 进化循环",
   "/evolution archive <variants|runs> [N] — 变异档案 / tick 运行记录",
   "/evolution help               — this message",
 ].join("\n");

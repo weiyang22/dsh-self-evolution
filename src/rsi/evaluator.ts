@@ -1,27 +1,27 @@
 /**
- * CascadeEvaluator — 级联评估器（v0.5.0 · RSI 闭环）。
- *
- * 借鉴 OpenEvolve evaluator.py 的级联模式（Stage1 快速验证 → Stage2 基础
- * 性能 → Stage3 综合评估，逐级阈值淘汰）与 rsi-projects-analysis.md 第 1 条
- * （级联 G2 评测省 60-80% LLM 成本）：
+ * CascadeEvaluator — 级联评估器（OpenEvolve cascade + DGM 动态门槛 +
+ * G2 LLM 内容判分 / 检索回退）。
  *
  *   L0 静态检查（纯函数，零成本）：payload 结构/长度/受保护路径
- *   L1 沙箱冒烟（SandboxRunner）：code → node --check；skill → 结构解析；
- *      prompt → 非空即过（无命令可跑）
- *   L2 基准任务：候选 vs 父代在 EvalTask 集上的检索命中质量（复用
- *      g2-provider 的评分口径：top-1=1.0 / top-N=0.5 / miss=0）
- *   L3 回归检查：held-out 任务集不回归（回归占比 ≤ tolerance）
+ *   L1 沙箱冒烟（SandboxRunner）：code → TS 类型擦除 + node --check（或
+ *      unified diff 结构校验）；skill → frontmatter 解析
+ *   L2 基准任务：候选全文 vs 父代全文（无父代时对比无候选基线）。
+ *      优先用 `judge` 读内容评真实效用（0-1，与 G2 同口径）；judge 不可用
+ *      时整体回退到全量在线索引的 BM25 检索排名（top-1=1.0 / top-N=0.5 / 0）。
+ *   L3 回归检查：独立 held-out 任务集不回归（回归占比 ≤ tolerance）；
+ *      若候选 L2 未达动态全量门槛（DGM 第二高分阈值），跳过昂贵的 L3 判分。
  *
- * 判定（fail-closed，与 decideVerdict 同哲学）：
- *   passed = 走到配置的最深层级
- *         且 基准无超限回归
- *         且（无父代）quality > 0 /（有父代）严格改进（requireImprovement）
+ * 判定（fail-closed）：
+ *   passed = 有基准任务 && 基准无超限回归
+ *         &&（无父代）quality > parentQuality + ε /（有父代）严格优于父代
+ *         && quality > 0
  *
- * novelty 不在这里算（需要全档案），由 loop 算完再入库。
+ * cost 轴（0-1）：真实评估代价归一化（LLM 判分调用数 + 处理字符量 +
+ * 沙箱执行次数），替代旧版恒为 1 的 `level / 3`。
  */
 import type { Recall } from "../recall.js";
 import type { EvalTask } from "../g2-provider.js";
-import { evaluateSkillAgainstTasks } from "../g2-provider.js";
+import { skillHitScore } from "../g2-provider.js";
 import type {
   EvalReport,
   EvolutionSkill,
@@ -29,7 +29,7 @@ import type {
   VariantKind,
 } from "../types.js";
 import { checkProtectedPath } from "../security.js";
-import type { SandboxRunner } from "./sandbox.js";
+import { SandboxRunner } from "./sandbox.js";
 
 export interface EvaluatorConfig {
   /** 必须严格优于父代（默认 true；种子变体无父代，自动豁免）。 */
@@ -38,45 +38,68 @@ export interface EvaluatorConfig {
   regressionTolerance: number;
   /** 是否启用 L1 沙箱冒烟（默认 true）。 */
   smokeCheck: boolean;
+  /** 未显式提供 heldoutTasks 时，从 tasks 确定性切出的 held-out 比例（默认 0.3）。 */
+  heldoutRatio?: number;
+  /**
+   * DGM 动态全量评测门槛（0-1）：L2 quality 低于该值且存在父代时，跳过
+   * L3 held-out LLM 判分（记录 metrics.l3Skipped=1，仍按 L2 结果判定）。
+   */
+  fullEvalThreshold?: number;
 }
 
 export const DEFAULT_EVALUATOR_CONFIG: EvaluatorConfig = {
   requireImprovement: true,
   regressionTolerance: 0,
   smokeCheck: true,
+  heldoutRatio: 0.3,
 };
 
 export interface EvaluatorDeps {
   /**
-   * 构建 Recall 索引的工厂（loop 注入）：给一组 skill 覆盖
-   * { name, content }，返回可检索的索引。候选变体以 candidate 身份进入
-   * 索引（替换父代），对照索引以父代身份进入。
+   * 构建全量 Recall 索引（可同步或异步）：必须包含**全部在线 skills/facts**，
+   * 并将 overrides 中的同名 skill 替换为候选内容（新名字则追加）。
+   * 这保证检索回退路径的候选与父代都在同一真实竞争池中比较。
    */
-  buildIndex: (overrides: Array<{ name: string; content: string }>) => Recall;
+  buildIndex: (overrides: Array<{ name: string; content: string }>) => Recall | Promise<Recall>;
   sandbox: SandboxRunner;
-  /** L2 基准任务集（复用 g2-provider 的 EvalTask 格式）。 */
-  tasks: EvalTask[];
-  /** L3 回归任务集（可与 tasks 相同文件的不同子集）。 */
-  heldoutTasks: EvalTask[];
+  /** 评测任务全集或惰性加载器（未给 heldoutTasks 时按 heldoutRatio 切分）。 */
+  tasks: EvalTask[] | (() => Promise<EvalTask[]>);
+  /** 显式 held-out 回归任务集（与 tasks 不重叠）。 */
+  heldoutTasks?: EvalTask[];
+  /** LLM 效用判分（G2 judgeSkillUsefulness 同签名）；返回 null 触发整体回退。 */
+  judge?: (taskQuery: string, guidance: string) => Promise<number | null>;
 }
 
 export interface EvaluateInput {
   kind: VariantKind;
   /** skill 名或工作区相对路径。 */
   target: string;
+  /** 已物化的候选全文（diff 由 loop 层先物化）。 */
   payload: string;
   /** 父代变体（种子变体为 null）。 */
   parent: EvolutionVariant | null;
-  /** 父代 skill（kind === "skill" 且父代在线时提供）。 */
+  /** 父代内容快照（kind === "skill" 时由 parent.payload 构造，而非在线覆盖后的版本）。 */
   parentSkill: EvolutionSkill | null;
+  /** 提案阶段消耗的字符量（prompt + output，供 cost 轴估算）。 */
+  proposalChars?: number;
+  /** DGM 动态全量评测门槛（由 loop 按档案第二高分计算后传入）。 */
+  fullEvalThreshold?: number;
+  /** 按当前会话装配的 LLM 判分器（优先于 deps.judge）。 */
+  judge?: (taskQuery: string, guidance: string) => Promise<number | null>;
 }
 
 export interface EvaluateOutcome {
   report: EvalReport;
   /** L2 基准平均分（quality 轴）。 */
   quality: number;
-  /** cost 轴：到达的层级 / 3。 */
+  /** 归一化评估代价（0-1，越小越省）。 */
   cost: number;
+}
+
+interface TaskScoreResult {
+  results: Array<{ taskId: string; candidateScore: number; parentScore: number }>;
+  mode: "llm-judge" | "retrieval";
+  llmCalls: number;
 }
 
 // ─── L0 静态检查（纯函数）──────────────────────────────────────────────
@@ -92,11 +115,10 @@ export function staticCheck(
 ): StaticCheckResult {
   const { kind, target, payload } = input;
   if (!target.trim()) return { passed: false, reason: "target is empty" };
-  if (!payload.trim()) return { passed: false, reason: "payload is empty" };
+  if (payload.trim().length === 0) return { passed: false, reason: "payload is empty" };
   if (payload.length > 128 * 1024) {
     return { passed: false, reason: "payload exceeds 128KiB" };
   }
-  // 受保护路径：prompt/code 变体的目标路径必须不在保护列表。
   if (kind !== "skill") {
     const check = checkProtectedPath(target, protectedGlobs);
     if (!check.allowed) {
@@ -104,8 +126,7 @@ export function staticCheck(
     }
   }
   if (kind === "skill") {
-    // SKILL.md 结构：必须有 frontmatter name/description。
-    const m = /^---\n([\s\S]*?)\n---/.exec(payload);
+    const m = /^---\r?\n([\s\S]*?)\r?\n---/.exec(payload);
     if (!m) {
       return { passed: false, reason: "skill payload missing frontmatter" };
     }
@@ -118,8 +139,9 @@ export function staticCheck(
     }
   }
   if (kind === "code") {
-    // diff 或全文补丁至少要有变更标记。
-    const isDiff = /^---\s/m.test(payload) && /^\+\+\+\s/m.test(payload);
+    const isDiff =
+      (/^---\s/m.test(payload) && /^\+\+\+\s/m.test(payload)) ||
+      /<{7} SEARCH/.test(payload);
     const isFullPatch = /^\/\/ EVOLVE-BLOCK/m.test(payload) || payload.length > 40;
     if (!isDiff && !isFullPatch) {
       return { passed: false, reason: "code payload has no change markers" };
@@ -137,11 +159,18 @@ async function smokeCheck(
   if (input.kind === "prompt") {
     return { passed: true, reason: "prompt payload: no smoke check needed" };
   }
+  if (input.kind === "code" && /^---\s+\S/m.test(input.payload) && /^\+\+\+\s+\S/m.test(input.payload)) {
+    const diff = SandboxRunner.checkUnifiedDiff(input.payload);
+    return { passed: diff.ok, reason: diff.reason };
+  }
   return sandbox.withSandbox(async (dir) => {
     if (input.kind === "code") {
-      const fileName = "candidate.js";
+      const isTs = /\.[cm]?ts$/i.test(input.target);
+      const fileName = isTs ? "candidate.ts" : "candidate.js";
       await sandbox.writeCandidate(dir, fileName, input.payload);
-      const result = await sandbox.syntaxCheck(dir, fileName);
+      const result = isTs
+        ? await sandbox.typecheckCandidate(dir, fileName)
+        : await sandbox.syntaxCheck(dir, fileName);
       if (!result.ok) {
         return {
           passed: false,
@@ -150,16 +179,45 @@ async function smokeCheck(
           }`,
         };
       }
-      return { passed: true, reason: "node --check passed" };
+      return { passed: true, reason: isTs ? "TS strip + node --check passed" : "node --check passed" };
     }
-    // skill：结构已由 L0 验证；冒烟 = frontmatter 解析 + 内容非空。
-    const fm = /^---\n([\s\S]*?)\n---/.exec(input.payload);
+    const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(input.payload);
     if (!fm) return { passed: false, reason: "frontmatter vanished" };
     return { passed: true, reason: "skill structure ok" };
   });
 }
 
-// ─── L2/L3 基准与回归 ───────────────────────────────────────────────────
+// ─── 任务切分与评分 ────────────────────────────────────────────────────
+
+/**
+ * 确定性 L2/L3 任务切分（FNV-1a(task.id)）：
+ *  - 0 任务 → 全空；1 任务 → 全归 bench（heldout 为空，不伪造回归）；
+ *  - ≥2 任务 → 按 heldoutRatio（默认 0.3）切出 heldout，保证两边都非空。
+ */
+export function splitTasksDeterministic(
+  tasks: EvalTask[],
+  heldoutRatio = 0.3,
+): { bench: EvalTask[]; heldout: EvalTask[] } {
+  if (tasks.length <= 1) return { bench: [...tasks], heldout: [] };
+  const ratio = Math.max(0.05, Math.min(0.5, heldoutRatio));
+  const heldoutCount = Math.max(1, Math.min(tasks.length - 1, Math.round(tasks.length * ratio)));
+  const ranked = tasks
+    .map((t) => ({ t, h: fnv1a(t.id) }))
+    .sort((a, b) => a.h - b.h);
+  const heldout = ranked.slice(0, heldoutCount).map((x) => x.t);
+  const heldoutIds = new Set(heldout.map((t) => t.id));
+  const bench = tasks.filter((t) => !heldoutIds.has(t.id));
+  return { bench, heldout };
+}
+
+function fnv1a(s: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
 
 function averageScore(results: Array<{ candidateScore: number }>): number {
   if (results.length === 0) return 0;
@@ -172,50 +230,155 @@ export class CascadeEvaluator {
     private readonly config: EvaluatorConfig = DEFAULT_EVALUATOR_CONFIG,
   ) {}
 
+  /** 候选 vs 父代在指定任务集上逐题打分（LLM 内容判分优先，整体回退检索）。 */
+  private async scoreTasks(
+    tasks: EvalTask[],
+    input: EvaluateInput,
+  ): Promise<TaskScoreResult> {
+    const parentContent = input.parentSkill?.content ?? null;
+    const parentName = input.parentSkill?.name ?? input.target;
+    const judge = input.judge ?? this.deps.judge;
+
+    if (judge) {
+      const llmResults: TaskScoreResult["results"] = [];
+      let llmCalls = 0;
+      let failed = false;
+      // 种子变体无父代：找当前在线索引中最相关的替代 skill 作为基线。
+      const altIndex = input.parentSkill ? null : await this.deps.buildIndex([]);
+      for (const task of tasks) {
+        const cand = await judge(task.query, input.payload);
+        llmCalls += 1;
+        if (cand === null) {
+          failed = true;
+          break;
+        }
+        let base = 0;
+        if (parentContent !== null) {
+          const p = await judge(task.query, parentContent);
+          llmCalls += 1;
+          if (p === null) {
+            failed = true;
+            break;
+          }
+          base = p;
+        } else if (altIndex) {
+          const alt = altIndex.search({ query: task.query, scope: "skills", limit: 1 }).skills[0];
+          if (alt) {
+            const p = await judge(task.query, alt.record.content);
+            llmCalls += 1;
+            if (p === null) {
+              failed = true;
+              break;
+            }
+            base = p;
+          }
+        }
+        llmResults.push({ taskId: task.id, candidateScore: cand, parentScore: base });
+      }
+      if (!failed) {
+        return { results: llmResults, mode: "llm-judge", llmCalls };
+      }
+    }
+
+    // 检索回退：候选索引与父代索引都包含全量在线 skills（同池竞争）。
+    const candidateIndex = await this.deps.buildIndex([
+      { name: input.target, content: input.payload },
+    ]);
+    const parentIndex = parentContent !== null
+      ? await this.deps.buildIndex([{ name: parentName, content: parentContent }])
+      : await this.deps.buildIndex([]);
+    const results = tasks.map((task) => {
+      const withCand = candidateIndex.search({
+        query: task.query,
+        scope: "skills",
+        limit: 4,
+        includeHiddenSkills: true,
+      });
+      const candidateScore = skillHitScore(withCand.skills, input.target);
+      const withoutCandHits = parentIndex.search({
+        query: task.query,
+        scope: "skills",
+        limit: 4,
+        includeHiddenSkills: true,
+      }).skills;
+      // 有父代：父代在 top-N 的命中分；无父代（种子）：无候选索引的 top-1
+      // 命中分（已有相关 skill 命中 top-1 时基线为 1.0，防虚假改进）。
+      const parentScore = parentContent !== null
+        ? skillHitScore(withoutCandHits, parentName)
+        : (withoutCandHits[0] ? 1.0 : 0);
+      return { taskId: task.id, candidateScore, parentScore };
+    });
+    return { results, mode: "retrieval", llmCalls: 0 };
+  }
+
   async evaluate(input: EvaluateInput): Promise<EvaluateOutcome> {
+    const startedAt = Date.now();
     const results: EvalReport["results"] = [];
     const metrics: Record<string, number> = {};
+    let llmCalls = 0;
+    let sandboxRuns = 0;
+    let scoringMode: "llm-judge" | "retrieval" | undefined;
+
+    const finish = (
+      level: number,
+      passed: boolean,
+      reason: string,
+      quality: number,
+      failedTaskIds?: string[],
+    ): EvaluateOutcome => {
+      const durationMs = Date.now() - startedAt;
+      const processedChars = (input.proposalChars ?? 0) + input.payload.length;
+      // 归一化代价：每次 LLM 调用 0.08，每 4k 字符 0.02，每次沙箱 0.05，
+      // 每 30s 耗时 0.1，上限 1。短路越早、判分越少，cost 越低。
+      const cost = Math.min(
+        1,
+        Number(
+          (
+            llmCalls * 0.08 +
+            (processedChars / 4096) * 0.02 +
+            sandboxRuns * 0.05 +
+            (durationMs / 30_000) * 0.1
+          ).toFixed(4),
+        ),
+      );
+      metrics["llmCalls"] = llmCalls;
+      metrics["durationMs"] = durationMs;
+      if (scoringMode) metrics["llmJudge"] = scoringMode === "llm-judge" ? 1 : 0;
+      return {
+        report: {
+          level,
+          passed,
+          results,
+          metrics,
+          reason,
+          ...(failedTaskIds?.length ? { failedTaskIds } : {}),
+          ...(scoringMode ? { scoringMode } : {}),
+        },
+        quality,
+        cost,
+      };
+    };
 
     // L0 静态。
     const l0 = staticCheck(input, ["**/.git/**", "**/node_modules/**"]);
     if (!l0.passed) {
-      return {
-        report: {
-          level: 0,
-          passed: false,
-          results: [],
-          metrics,
-          reason: `L0 static: ${l0.reason}`,
-        },
-        quality: 0,
-        cost: 0,
-      };
+      return finish(0, false, `L0 static: ${l0.reason}`, 0);
     }
     metrics["l0"] = 1;
 
     // L1 冒烟。
     if (this.config.smokeCheck) {
+      sandboxRuns += 1;
       const l1 = await smokeCheck(this.deps.sandbox, input);
       metrics["l1"] = l1.passed ? 1 : 0;
       if (!l1.passed) {
-        return {
-          report: {
-            level: 1,
-            passed: false,
-            results: [],
-            metrics,
-            reason: `L1 smoke: ${l1.reason}`,
-          },
-          quality: 0,
-          cost: 1 / 3,
-        };
+        return finish(1, false, `L1 smoke: ${l1.reason}`, 0);
       }
     } else {
-      metrics["l1"] = -1; // 未启用
+      metrics["l1"] = -1;
     }
 
-    // 任务筛选口径与 g2-provider 一致：跳过 no-inject-correct 与指向
-    // 其他 skill 的任务（kind === "skill" 时）。
+    // 任务筛选 + 确定性 L2/L3 切分（修复 v2.2 heldoutTasks === tasks 泄漏）。
     const relevant = (tasks: EvalTask[]): EvalTask[] =>
       input.kind === "skill"
         ? tasks.filter(
@@ -225,119 +388,54 @@ export class CascadeEvaluator {
           )
         : tasks;
 
-    const bench = relevant(this.deps.tasks);
-    const heldout = relevant(this.deps.heldoutTasks);
+    const explicitHeldout = this.deps.heldoutTasks && this.deps.heldoutTasks.length > 0;
+    const rawTasks = typeof this.deps.tasks === "function" ? await this.deps.tasks() : this.deps.tasks;
+    const split = explicitHeldout
+      ? { bench: rawTasks, heldout: this.deps.heldoutTasks! }
+      : splitTasksDeterministic(rawTasks, this.config.heldoutRatio ?? 0.3);
+    const bench = relevant(split.bench);
+    const heldout = explicitHeldout
+      ? relevant(split.heldout)
+      : relevant(split.heldout).filter((t) => !bench.some((b) => b.id === t.id));
 
-    // L2 基准：候选索引（候选替换父代）vs 父代索引。
+    // L2 基准：候选全文 vs 父代全文。
     let quality = 0;
     let parentQuality = 0;
     if (bench.length > 0) {
-      const candidateSkill =
-        input.kind === "skill" ? { name: input.target, content: input.payload } : null;
-      const parentSkillObj =
-        input.parentSkill !== null &&
-        input.kind === "skill" &&
-        input.parent?.kind === "skill"
-          ? { name: input.parent.target, content: input.parentSkill.content }
-          : null;
-      // 候选索引：移除父代 skill 条目，注入候选。
-      const candidateOverrides = candidateSkill
-        ? [candidateSkill]
-        : [];
-      // 父代索引：注入父代（若存在）。
-      const parentOverrides = parentSkillObj ? [parentSkillObj] : [];
-
-      const candidateIndex = this.deps.buildIndex(candidateOverrides);
-      const parentIndex = this.deps.buildIndex(parentOverrides);
-
-      const fakeCandidate: EvolutionSkill = {
-        skillId: "candidate",
-        name: input.target,
-        description: "",
-        content: input.payload,
-        invocation: { modelInvocable: true, userInvocable: false },
-        sourceFactIds: [],
-        tags: [],
-        schemaVersion: "evolution.skill.v1alpha1",
-        contentHash: "sha256:candidate",
-        source: "rsi-evaluator",
-        createdAt: new Date().toISOString(),
-        evidenceRefs: [],
-        hardConstraints: [],
-        evalStatus: "verified",
-        utility: { ewma: 0, samples: 0, lastUpdatedAt: "1970-01-01T00:00:00.000Z" },
-        followMisses: 0,
-      } as EvolutionSkill;
-
-      const candidateResults = evaluateSkillAgainstTasks(
-        fakeCandidate,
-        bench,
-        (include) => (include ? candidateIndex : parentIndex),
-      );
-      // 注意：evaluateSkillAgainstTasks 的 injected 侧以 fakeCandidate.name
-      // 命中候选索引；baseline 侧的「相关替代」判定以 parentIndex 为准。
-      for (const r of candidateResults) {
-        results.push({
-          taskId: r.taskId,
-          candidateScore: r.injectedScore,
-          parentScore: r.baselineScore,
-        });
-      }
+      const l2 = await this.scoreTasks(bench, input);
+      llmCalls += l2.llmCalls;
+      scoringMode = l2.mode;
+      results.push(...l2.results);
       quality = averageScore(results);
       parentQuality =
         results.length === 0
           ? 0
           : results.reduce((a, r) => a + r.parentScore, 0) / results.length;
       metrics["parentQuality"] = parentQuality;
+      metrics["benchTaskCount"] = results.length;
     }
     metrics["l2"] = bench.length > 0 ? 1 : -1;
 
-    // L3 回归：held-out 上候选不得低于父代超过 tolerance。
+    // L3 回归：独立 held-out 任务集（DGM 动态门槛决定是否值得跑全量）。
     let regressionRate = 0;
-    if (heldout.length > 0) {
-      const candidateSkill =
-        input.kind === "skill" ? { name: input.target, content: input.payload } : null;
-      const parentSkillObj =
-        input.parentSkill !== null &&
-        input.kind === "skill" &&
-        input.parent?.kind === "skill"
-          ? { name: input.parent.target, content: input.parentSkill.content }
-          : null;
-      const candidateIndex = this.deps.buildIndex(
-        candidateSkill ? [candidateSkill] : [],
-      );
-      const parentIndex = this.deps.buildIndex(
-        parentSkillObj ? [parentSkillObj] : [],
-      );
-      const fakeCandidate: EvolutionSkill = {
-        skillId: "candidate",
-        name: input.target,
-        description: "",
-        content: input.payload,
-        invocation: { modelInvocable: true, userInvocable: false },
-        sourceFactIds: [],
-        tags: [],
-        schemaVersion: "evolution.skill.v1alpha1",
-        contentHash: "sha256:candidate",
-        source: "rsi-evaluator",
-        createdAt: new Date().toISOString(),
-        evidenceRefs: [],
-        hardConstraints: [],
-        evalStatus: "verified",
-        utility: { ewma: 0, samples: 0, lastUpdatedAt: "1970-01-01T00:00:00.000Z" },
-        followMisses: 0,
-      } as EvolutionSkill;
-      const heldoutResults = evaluateSkillAgainstTasks(
-        fakeCandidate,
-        heldout,
-        (include) => (include ? candidateIndex : parentIndex),
-      );
-      const regressions = heldoutResults.filter(
-        (r) => r.injectedScore < r.baselineScore,
-      ).length;
+    const threshold = input.fullEvalThreshold ?? this.config.fullEvalThreshold ?? 0;
+    const skipL3 =
+      heldout.length > 0 &&
+      threshold > 0 &&
+      input.parent !== null &&
+      quality < threshold;
+    if (heldout.length > 0 && !skipL3) {
+      const l3 = await this.scoreTasks(heldout, input);
+      llmCalls += l3.llmCalls;
+      const regressions = l3.results.filter((r) => r.candidateScore < r.parentScore);
       regressionRate =
-        heldoutResults.length === 0 ? 0 : regressions / heldoutResults.length;
+        l3.results.length === 0 ? 0 : regressions.length / l3.results.length;
       metrics["heldoutRegressionRate"] = regressionRate;
+      metrics["heldoutTaskCount"] = l3.results.length;
+      metrics["l3"] = 1;
+    } else {
+      metrics["l3"] = -1;
+      if (skipL3) metrics["l3Skipped"] = 1;
     }
 
     // ── 判定（fail-closed）──
@@ -345,12 +443,16 @@ export class CascadeEvaluator {
     const noBenchmarkRegression = regressionRate <= this.config.regressionTolerance;
     const improvement =
       input.parent === null
-        ? quality > 0 // 种子：有正分即可
+        ? quality > parentQuality + 1e-9
         : this.config.requireImprovement
           ? quality > parentQuality + 1e-9
           : quality >= parentQuality;
     const passed =
       hasBenchmark && noBenchmarkRegression && improvement && quality > 0;
+
+    const failedTaskIds = results
+      .filter((r) => r.candidateScore <= r.parentScore)
+      .map((r) => r.taskId);
 
     const reason = !hasBenchmark
       ? "no benchmark tasks — cannot verify, rejected (fail-closed)"
@@ -358,18 +460,8 @@ export class CascadeEvaluator {
         ? `held-out regression rate ${(regressionRate * 100).toFixed(0)}% exceeds tolerance`
         : !improvement
           ? `no strict improvement over parent (candidate ${quality.toFixed(3)} vs parent ${parentQuality.toFixed(3)})`
-          : `improved: ${quality.toFixed(3)} vs parent ${parentQuality.toFixed(3)} over ${results.length} tasks`;
+          : `improved: ${quality.toFixed(3)} vs parent ${parentQuality.toFixed(3)} over ${results.length} tasks (${scoringMode ?? "n/a"})`;
 
-    return {
-      report: {
-        level: 3,
-        passed,
-        results,
-        metrics,
-        reason,
-      },
-      quality,
-      cost: 1,
-    };
+    return finish(3, passed, reason, quality, passed ? undefined : failedTaskIds);
   }
 }

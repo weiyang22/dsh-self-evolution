@@ -251,6 +251,10 @@ export interface EvalReport {
   metrics: Record<string, number>;
   /** 一句话判定依据。 */
   reason: string;
+  /** 未达标（candidateScore < parentScore）的任务 id，供 FIX 模式定向修复。 */
+  failedTaskIds?: string[];
+  /** L2/L3 评分口径：llm-judge（读内容判效用）或 retrieval（检索排名回退）。 */
+  scoringMode?: "llm-judge" | "retrieval";
 }
 
 export type VariantStatus = "evaluated" | "accepted" | "rejected" | "applied";
@@ -269,7 +273,7 @@ export interface EvolutionVariant {
   kind: VariantKind;
   /** skill: skill 名；prompt/code: 工作区相对路径。 */
   target: string;
-  /** 候选内容：skill/prompt 为全文；code 为 unified diff。 */
+  /** 候选内容：skill/prompt 为全文（或物化后的全文）；code 为补丁。 */
   payload: string;
   /** 一句话改动描述（LLM 生成，供 inspiration 上下文复用）。 */
   changesDescription: string;
@@ -280,6 +284,25 @@ export interface EvolutionVariant {
   /** 特征网格单元键（kind:qualityBucket）。 */
   featureCell: string;
   evalReport: EvalReport;
+  /** 展示给 LLM 的指标（防 reward gaming：不含 held-out 细节与精确私有分）。 */
+  publicMetrics?: Record<string, number>;
+  /** 仅用于内部排序的私有指标（held-out 回归率、精确基准分等）。 */
+  privateMetrics?: Record<string, number>;
+  /** OpenEvolve artifact 侧信道：失败任务与脱敏后的错误摘要，回灌下轮提案。 */
+  artifact?: {
+    failedTaskIds: string[];
+    errorSummary?: string;
+  };
+  /** skill-only 写回前的在线内容快照（回滚依据）。 */
+  snapshotBefore?: string;
+  /** skill-only 写回前的 description 快照。 */
+  descriptionBefore?: string;
+  /** 写回完成时间。 */
+  appliedAt?: string;
+  /** 岛间迁移副本标记（OpenEvolve migrant）。 */
+  migrant?: boolean;
+  /** 生成本提案时参考的灵感变体 id（ShinkaEvolve inspiration lineage）。 */
+  inspirationIds?: string[];
   schemaVersion: typeof SCHEMA_VERSIONS.variant;
   contentHash: string;
   source: string;
@@ -300,7 +323,25 @@ export interface RsiRunRecord {
   applied: string[];
   rejected: number;
   errors: string[];
+  /** 本 tick 是否处于 FIX 模式（无正确变体或停滞时定向修复失败变体）。 */
+  fixMode?: boolean;
+  /** 本 tick 触发的岛间迁移副本数。 */
+  migrated?: number;
+  /** 本 tick 总耗时（ms）。 */
+  durationMs?: number;
   startedAt: string;
   finishedAt: string;
   schemaVersion: typeof SCHEMA_VERSIONS.rsiRun;
+}
+
+/** RSI 循环持久化状态（rsi/state.json）。 */
+export interface RsiLoopState {
+  generation: number;
+  totalTicks: number;
+  lastTickAt?: string;
+  /** 历史最高 quality 的通过变体（OpenEvolve best_program_id）。 */
+  bestVariantId?: string;
+  bestQuality?: number;
+  /** MAP-Elites 同格精英表：featureCell → 当前占据该格的 variantId。 */
+  elites?: Record<string, string>;
 }

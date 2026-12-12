@@ -54,24 +54,115 @@ export function featureCellOf(v: Pick<EvolutionVariant, "kind" | "metrics">): st
 }
 
 /**
- * 岛分配（OpenEvolve 环状迁移的静态版）：按 (kind, featureCell) 哈希
- * 确定岛 id，同 cell 的变体聚在同一岛内竞争；迁移在 loop 层按代数触发。
- * 确定性（无随机）保证重放一致。
+ * 岛分配（OpenEvolve 多岛独立进化的稳定版）：
+ * 按 `kind|target` 哈希确定岛 id——**不含 qualityBucket**，保证同一目标
+ * 的谱系跨代留在同一岛内（修复 v2.2 质量变化导致跳岛的问题）。
+ * 确定性（无随机）保证重放一致；迁移由 loop 按 migrationInterval 触发。
  */
 export function assignIsland(
   v: Pick<EvolutionVariant, "kind" | "metrics" | "target">,
   islandCount: number,
 ): number {
   if (islandCount <= 1) return 0;
-  const cell = featureCellOf(v);
-  // FNV-1a over cell+target —— 稳定散列，不依赖 Math.random。
+  // FNV-1a over kind|target —— 稳定散列，不依赖 Math.random。
   let hash = 0x811c9dc5;
-  const key = `${cell}|${v.target}`;
+  const key = `${v.kind}|${v.target}`;
   for (let i = 0; i < key.length; i++) {
     hash ^= key.charCodeAt(i);
     hash = Math.imul(hash, 0x01000193);
   }
   return Math.abs(hash) % islandCount;
+}
+
+// ─── MAP-Elites 同格精英竞争 + 绝对最优 + 岛迁移 ───────────────────────
+
+/**
+ * 计算每个 featureCell 的占据者（OpenEvolve database.py:604-693）：
+ * 仅 `evalReport.passed === true` 的变体参与竞争；同格比 quality，
+ * 平分比 cost（低者胜），再平分比 createdAt（新者胜）。
+ */
+export function computeCellElites(
+  variants: EvolutionVariant[],
+): Record<string, string> {
+  const elites: Record<string, string> = {};
+  const byId = new Map(variants.map((v) => [v.variantId, v]));
+  const cells = new Set(variants.map((v) => v.featureCell));
+  for (const cell of cells) {
+    const candidates = variants.filter(
+      (v) => v.featureCell === cell && v.evalReport.passed === true,
+    );
+    if (candidates.length === 0) continue;
+    candidates.sort((a, b) => {
+      if (Math.abs(a.metrics.quality - b.metrics.quality) > 1e-9) {
+        return b.metrics.quality - a.metrics.quality;
+      }
+      if (Math.abs(a.metrics.cost - b.metrics.cost) > 1e-9) {
+        return a.metrics.cost - b.metrics.cost;
+      }
+      return b.createdAt.localeCompare(a.createdAt);
+    });
+    const winner = candidates[0];
+    if (winner && byId.has(winner.variantId)) elites[cell] = winner.variantId;
+  }
+  return elites;
+}
+
+/** 全局绝对最优追踪（OpenEvolve _update_best_program）。 */
+export function bestPassedVariant(
+  variants: EvolutionVariant[],
+): EvolutionVariant | null {
+  let best: EvolutionVariant | null = null;
+  for (const v of variants) {
+    if (!v.evalReport.passed) continue;
+    if (!best || v.metrics.quality > best.metrics.quality + 1e-9) best = v;
+  }
+  return best;
+}
+
+export interface MigrationPlan {
+  source: EvolutionVariant;
+  targetIsland: number;
+}
+
+/**
+ * 岛间迁移计划（OpenEvolve migrate_programs + ShinkaEvolve elitist migration）：
+ * 每到 migrationInterval 代，把每岛当前精英**复制**到下一岛（环状拓扑），
+ * 源岛保留（island elitism）；目标岛已有相同 payload 时跳过。
+ */
+export function planIslandMigration(
+  variants: EvolutionVariant[],
+  islandCount: number,
+  generation: number,
+  interval = 10,
+): MigrationPlan[] {
+  if (islandCount <= 1 || interval <= 0 || generation <= 0) return [];
+  if (generation % interval !== 0) return [];
+  const elites = computeCellElites(variants);
+  const eliteSet = new Set(Object.values(elites));
+  const byIsland = new Map<number, EvolutionVariant[]>();
+  for (const v of variants) {
+    if (!eliteSet.has(v.variantId)) continue;
+    const list = byIsland.get(v.islandId) ?? [];
+    list.push(v);
+    byIsland.set(v.islandId, list);
+  }
+  const existingByIsland = new Map<number, Set<string>>();
+  for (const v of variants) {
+    const set = existingByIsland.get(v.islandId) ?? new Set<string>();
+    set.add(v.payload);
+    existingByIsland.set(v.islandId, set);
+  }
+  const plans: MigrationPlan[] = [];
+  for (const [islandId, list] of [...byIsland.entries()].sort((a, b) => a[0] - b[0])) {
+    const targetIsland = (islandId + 1) % islandCount;
+    const targetPayloads = existingByIsland.get(targetIsland) ?? new Set<string>();
+    for (const source of list.sort((a, b) => b.metrics.quality - a.metrics.quality)) {
+      if (targetPayloads.has(source.payload)) continue;
+      plans.push({ source, targetIsland });
+      targetPayloads.add(source.payload);
+    }
+  }
+  return plans;
 }
 
 // ─── Novelty（ShinkaEvolve novelty search 的轻量版）─────────────────────
@@ -151,14 +242,36 @@ export function sampleParent(
   weights: number[],
   rng: () => number = Math.random,
 ): EvolutionVariant | null {
-  if (variants.length === 0) return null;
-  let r = rng();
+  return sampleParentExcluding(variants, weights, new Set(), rng);
+}
+
+/**
+ * 排斥重采样（ShinkaEvolve rejection sampling）：从候选池中剔除已尝试的
+ * 父代后按权重重采样；全部被排除时返回 null。
+ */
+export function sampleParentExcluding(
+  variants: EvolutionVariant[],
+  weights: number[],
+  excludeIds: ReadonlySet<string>,
+  rng: () => number = Math.random,
+): EvolutionVariant | null {
+  const pool: EvolutionVariant[] = [];
+  const poolWeights: number[] = [];
   for (let i = 0; i < variants.length; i++) {
-    const w = weights[i] ?? 0;
-    if (r < w) return variants[i] as EvolutionVariant;
+    const v = variants[i]!;
+    if (excludeIds.has(v.variantId)) continue;
+    pool.push(v);
+    poolWeights.push(weights[i] ?? 0);
+  }
+  if (pool.length === 0) return null;
+  const sum = poolWeights.reduce((a, b) => a + b, 0);
+  let r = rng() * (sum > 0 ? sum : 1);
+  for (let i = 0; i < pool.length; i++) {
+    const w = sum > 0 ? poolWeights[i]! : 1;
+    if (r < w) return pool[i]!;
     r -= w;
   }
-  return variants[variants.length - 1] as EvolutionVariant;
+  return pool[pool.length - 1]!;
 }
 
 // ─── 灵感采样（ShinkaEvolve inspiration + OpenEvolve 双选择）────────────
@@ -203,7 +316,56 @@ export function sampleInspiration(
     const v = rest.splice(idx, 1)[0];
     if (v) push(v);
   }
+  // ShinkaEvolve InspirationContextBuilder（ascending）：按质量从低到高排列，
+  // 让最优样本出现在 prompt 末尾，利用 LLM 近因偏好放大好样本的影响力。
+  picked.sort((a, b) => a.metrics.quality - b.metrics.quality);
   return picked;
+}
+
+// ─── 档案修剪（硬容量上限 + 保护 applied / best / 精英 / 谱系）─────────
+
+/**
+ * 计算需要淘汰的变体 id（修复 v2.2 修剪死锁）：
+ *  - 硬保护：`applied` 与 `bestVariantId`（绝不删）；
+ *  - 软保护：当前 cell 精英与 applied/best 的直系父代（最后才考虑）；
+ *  - 其余按 quality 升序（rejected 优先）、同分按 createdAt 升序淘汰，
+ *    直到总数 ≤ maxVariants。软保护仅在硬上限仍无法满足时才被突破。
+ */
+export function selectPruneVictims(
+  all: EvolutionVariant[],
+  maxVariants: number,
+  state: { bestVariantId?: string; elites?: Record<string, string> },
+): string[] {
+  let excess = all.length - maxVariants;
+  if (excess <= 0) return [];
+  const hardProtected = new Set<string>();
+  if (state.bestVariantId) hardProtected.add(state.bestVariantId);
+  const softProtected = new Set<string>();
+  for (const id of Object.values(state.elites ?? {})) softProtected.add(id);
+  for (const v of all) {
+    if ((v.status === "applied" || v.variantId === state.bestVariantId) && v.parentId) {
+      softProtected.add(v.parentId);
+    }
+  }
+  const rank = (v: EvolutionVariant): number =>
+    v.status === "rejected" ? 0 : 1;
+  const sortWeakFirst = (a: EvolutionVariant, b: EvolutionVariant): number => {
+    if (rank(a) !== rank(b)) return rank(a) - rank(b);
+    if (Math.abs(a.metrics.quality - b.metrics.quality) > 1e-9) {
+      return a.metrics.quality - b.metrics.quality;
+    }
+    return a.createdAt.localeCompare(b.createdAt);
+  };
+  const victims: string[] = [];
+  const deletable = all.filter((v) => !hardProtected.has(v.variantId) && v.status !== "applied");
+  const normal = deletable.filter((v) => !softProtected.has(v.variantId)).sort(sortWeakFirst);
+  const soft = deletable.filter((v) => softProtected.has(v.variantId)).sort(sortWeakFirst);
+  for (const v of [...normal, ...soft]) {
+    if (excess <= 0) break;
+    victims.push(v.variantId);
+    excess -= 1;
+  }
+  return victims;
 }
 
 // ─── 停滞检测（ShinkaEvolve 停滞孵化新岛的启发式）───────────────────────

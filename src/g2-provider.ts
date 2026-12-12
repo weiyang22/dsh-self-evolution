@@ -124,8 +124,8 @@ export function evaluateSkillAgainstTasks(
   return results;
 }
 
-/** 目标 skill 在 top-N 中的命中质量。 */
-function skillHitScore(
+/** 目标 skill 在 top-N 中的命中质量（RSI evaluator 检索回退路径复用）。 */
+export function skillHitScore(
   hits: Array<{ record: { name: string } }>,
   skillName: string,
 ): number {

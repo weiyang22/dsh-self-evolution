@@ -31,11 +31,14 @@ skill、修改提案和审计事件持久化到本地，并在后续对话中按
   判分（判分误差/后来失效的 skill 不会靠一次晋升评测混一辈子）；③跟随率
   （注入后连续 N 窗未被 agent 输出体现 → 淘汰，零配置）。淘汰统一走
   tombstone 三通道闭环 + 审计，可回溯。
-- **RSI 进化循环（v2.2，默认关闭）**：变异-评估-归档的受控闭环——子代理对
-  skill/prompt/代码提出变异，级联评估（L0 静态 → L1 沙箱冒烟 → L2 基准 →
-  L3 回归）判定，**成功与失败都连同评测报告入档**（Pareto 前沿 + MAP-Elites
-  feature grid + 岛屿分配保留多样性）；`skill-only` 模式下通过评测的 skill
-  变体写回在线注册与 SKILL.md。沙箱隔离（realpath 边界复验 + 命令白名单）。
+- **RSI 进化循环（默认关闭）**：变异-评估-归档-应用的受控闭环——DGM 两段式
+  诊断与实现 + OpenEvolve SEARCH/REPLACE diff 算子与 artifacts 错误回灌
+  （密钥脱敏）+ ShinkaEvolve novelty 排斥重采样与 FIX 模式；级联评估
+  （L0 静态 → L1 TS/JS 沙箱冒烟 → L2 LLM 内容判分 → L3 独立 held-out 回归）
+  判定，**成功与失败都连同评测报告入档**（Pareto 前沿 + 真 MAP-Elites 同格
+  精英竞争 + 周期岛间迁移）；三种应用模式：`observe`（只入档）、`skill-only`
+  （快照 + 隔离区 + 写前账本写回，自动触发 G2 复评）、`supervised`（人工
+  `/evolution rsi approve`），支持一键 `/evolution rsi rollback`。
   详见 **[docs/rsi-design.md](./docs/rsi-design.md)**。
 - **可选 SQLite 后端**：`storageBackend: "sqlite"` 切换到 node:sqlite
   （零 native 依赖），事务写入 + 单文件存储，适合大记忆库。
@@ -130,11 +133,15 @@ dsh plugin --profile <profile名> add "$(pwd)"
 | `embeddingModel` | `text-embedding-3-small` | embedding 模型名。 |
 | `embeddingWeight` | `0.3` | 向量分数在混合排序中的权重（0-1）。 |
 | `rsiEnabled` | `false` | RSI 进化循环总开关（显式 opt-in）。 |
-| `rsiMode` | `observe` | `observe` 只入档不写回；`skill-only` 把通过的 skill 变体写回在线 skill。 |
+| `rsiMode` | `observe` | `observe` 只入档；`skill-only` 自动写回 skill；`supervised` 等待 `/evolution rsi approve`。 |
 | `rsiProposalsPerTick` | `2` | 每 tick 最多提案数。 |
-| `rsiMaxVariants` | `200` | 变异档案容量上限（超限修剪最弱非 applied 变体）。 |
-| `rsiNoveltyThreshold` | `0.05` | novelty 门禁：与档案最小 token-Jaccard 距离低于该值拒收。 |
+| `rsiMaxVariants` | `200` | 变异档案容量硬上限（applied 与历史最优豁免）。 |
+| `rsiNoveltyThreshold` | `0.05` | novelty 门禁：与档案最小 token-Jaccard 距离低于该值触发重采样。 |
 | `rsiProvider` | `spawn` | RSI 提案子代理 provider。 |
+| `rsiIslands` | `3` | 进化岛数量（按 `kind\|target` 稳定散列，谱系不跨代跳岛）。 |
+| `rsiRequireImprovement` | `true` | 是否必须严格优于父代（含种子 vs 无候选基线）。 |
+| `rsiHeldoutRatio` | `0.3` | 未提供独立 held-out 文件时，从评测集确定性切出的回归集比例。 |
+| `rsiMigrationInterval` | `10` | 岛间迁移间隔（每 N 代复制各岛精英到相邻岛；0 = 关闭）。 |
 
 记忆按工作区路径哈希自动隔离：同一项目的新对话复用记忆，其他项目不可见。
 
@@ -154,7 +161,8 @@ dsh plugin --profile <profile名> add "$(pwd)"
 - `evolution_sandbox_test` — 在一次性沙箱里语法检查/冒烟测试候选代码
 
 `/evolution` 命令用于高级检查：`help` / `list facts` / `list skills` /
-`review` / `show <id>` / `forget <id>` / `rsi status|tick|pareto|lineage` /
+`review` / `show <id>` / `forget <id>` /
+`rsi status|tick [n]|approve <id>|rollback <id>|pareto|lineage <id>` /
 `archive variants|runs`。
 
 ## 目录结构
@@ -183,14 +191,14 @@ src/
   security.ts       # 哈希、稳定序列化、路径安全
   mcp-server.ts     # MCP 桥接（跨 agent 复用记忆库）
   sqlite-store.ts   # SQLite 存储后端（可选，node:sqlite）
-  rsi/              # RSI 进化循环（v2.2）
-    types.ts        #   循环契约（RsiProposal / RsiConfig / TickResult）
-    archive.ts      #   变异档案算法（Pareto / MAP-Elites / 岛屿 / novelty）
-    sandbox.ts      #   沙箱执行器（realpath 边界 + 命令白名单）
-    proposer.ts     #   提案子代理装配（档案现状 + 灵感样本 + 硬约束）
-    evaluator.ts    #   级联评估（L0 静态 → L1 冒烟 → L2 基准 → L3 回归）
-    loop.ts         #   tick 状态机 + 运行记录 + 写回回调
-tests/              # vitest（35 个文件、305 个用例）
+  rsi/              # RSI 进化循环
+    types.ts        #   循环契约统一出口（RsiProposal / RsiConfig / TickResult）
+    archive.ts      #   变异档案算法（Pareto / 真 MAP-Elites / 岛迁移 / novelty / 修剪）
+    sandbox.ts      #   沙箱执行器（realpath 边界 + 拒绝列表 + TS 类型擦除冒烟）
+    proposer.ts     #   两段式诊断与实现 + SEARCH/REPLACE diff + 密钥脱敏 + FIX 提示
+    evaluator.ts    #   级联评估（L0 静态 → L1 冒烟 → L2 LLM 判分 → L3 独立 held-out）
+    loop.ts         #   tick 状态机（互斥锁 + 重采样 + 账本写回 + approve/rollback）
+tests/              # vitest（38 个文件、327 个用例）
 schemas/            # 记录格式 JSON Schema（v1alpha1）
 docs/DEPLOY.md      # LLM 可直接执行的部署教程
 docs/DEVELOPMENT.md # 开发指南（含 DSH 文档对照清单）

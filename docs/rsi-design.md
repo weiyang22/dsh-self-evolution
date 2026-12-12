@@ -1,111 +1,104 @@
-# RSI 进化循环设计（v2.2）
+# RSI 进化循环设计（v2.3）
 
 > RSI = Recursive Self-Improvement。本插件在既有「证据驱动记忆 + skill 晋升 +
-> G2 评测」之上，增加一个**受控的变异-评估-归档循环**：让 agent 对自己的
-> skill / prompt / 代码片段提出变异，用级联评估器判定优劣，把每次尝试（成功
-> 与失败都算）连同评测报告归档，并以多目标（quality / novelty / cost）保留
-> 多样性。
+> G2 评测」之上，运行一个**受控的变异-评估-归档-应用闭环**：让 agent 对自己的
+> skill / prompt / 代码提出变异，用级联评估器（LLM 内容判分 + 独立 held-out
+> 回归）判定优劣，把每次尝试（成功与失败都算）连同评测报告与错误 artifact
+> 归档，并以多目标（quality / novelty / cost）+ 真 MAP-Elites + 多岛迁移保留
+> 多样性，最后在快照、隔离区与写前账本保护下写回并触发 G2 复评。
+>
+> v2.3 变更：修复 v2.2 owner review（`reports/owner-review-v2.2.0.md`）中的
+> 全部 P0/P1 缺陷，并落地 DGM 两段式、OpenEvolve diff/artifacts/真 MAP-Elites、
+> ShinkaEvolve rejection sampling / FIX 模式。
 
 ## 动机
 
 升级前的插件更像一个**蒸馏器**：反思 → 提炼事实 → 晋升 skill → 一次性评测。
-它只有"产生"没有"迭代"——一个 skill 晋升后，除非过期/淘汰，不会再被系统性地
-改进。RSI 循环补上缺失的另一半：**以档案为素材、以评测为选择压的持续变异**。
+它只有"产生"没有"迭代"。RSI 循环补上缺失的另一半：**以档案为素材、以实证
+评测为选择压的持续变异**。
 
 ## 架构
 
 ```
-             ┌────────────────────────────────────────────────┐
-             │                    RSILoop.tick()               │
-             └────────────────────────────────────────────────┘
-   1 propose      2 gate        3 evaluate       4 archive      5 apply
-┌───────────┐  ┌───────────┐  ┌─────────────┐  ┌───────────┐  ┌──────────┐
-│ RsiProposer│→│ novelty + │→ │ CascadeEval │→ │ Evolution │→ │ skill-only│
-│ (子代理)   │  │ 容量门禁  │  │ L0→L1→L2→L3 │  │ Store     │  │ 模式写回  │
-└───────────┘  └───────────┘  └─────────────┘  └───────────┘  └──────────┘
-                                   │ 沙箱                        │
-                                   ▼                             ▼
-                             SandboxRunner                SkillRegistry +
-                             (mkdtemp + 白名单)           SKILL.md 落盘
+                ┌──────────────────────────────────────────────────┐
+                │              RSILoop.tick()（互斥串行）           │
+                └──────────────────────────────────────────────────┘
+  1 select        2 propose           3 gate           4 evaluate
+┌───────────┐   ┌────────────────┐   ┌─────────────┐   ┌──────────────────┐
+│ Pareto +  │→ │ DGM 两段式：    │→ │ diff 物化 + │→ │ CascadeEvaluator │
+│ 子代惩罚  │   │ diagnose→impl  │   │ novelty门禁 │   │ L0→L1→L2→L3      │
+│ (FIX 模式)│   │ +排斥重采样≤3  │   │ +语义灰区   │   │ LLM判分/检索回退 │
+└───────────┘   └────────────────┘   └─────────────┘   └──────────────────┘
+                                                            │
+  6 maintain             5 archive / apply                   ▼
+┌──────────────────┐   ┌────────────────────────────┐   SandboxRunner
+│ 真 MAP-Elites    │← │ accepted/rejected 同权入档  │   (mkdtemp + realpath
+│ 同格精英 + best  │   │ skill-only / approve：      │    + 拒绝列表 + TS擦除)
+│ + 周期岛间迁移   │   │ 快照→隔离区→账本→写回→G2复评│
+└──────────────────┘   └────────────────────────────┘
 ```
 
-### 模块（`src/rsi/`）
+### 模块（`src/rsi/`，6 个文件）
 
 | 文件 | 职责 |
 |---|---|
-| `types.ts` | `RsiProposal` / `RsiConfig` / `TickResult` 等循环契约。 |
-| `archive.ts` | 变异档案算法：Pareto 支配与前沿、MAP-Elites 式 feature cell（`kind:qualityBucket`）、岛屿分配（FNV-1a 确定性哈希）、token-Jaccard novelty 门禁、父代采样（Pareto 前沿 ×5 + 1/(1+children) 权重）、灵感样本采样、停滞检测（连续 5 个无果 tick）、谱系查询。 |
-| `sandbox.ts` | `SandboxRunner`：一次性临时目录（`dsh-rsi-` 前缀）+ `realpath` 物理路径边界复验（symlink-safe）+ 敏感路径拒绝列表（`.env*`、`*.pem`、`*.key`、`id_rsa*`、`.git`、`secrets`；词法层+物理层各查一次）+ 命令白名单（`node`/`git`）+ argv 路径穿越/绝对路径拒绝 + 选项注入防护（除固定 `node --check` 外拒绝 `-` 开头参数）+ 最小环境变量。 |
-| `proposer.ts` | `RsiProposer`：组装「档案现状 + 父代 + 灵感样本 + 硬约束」提示，经子代理产出结构化变异提案（`kind`/`target`/`change`/`rationale`/`expectedEffect`）。 |
-| `evaluator.ts` | `CascadeEvaluator`：L0 静态检查（非空/长度/受保护路径）→ L1 沙箱冒烟（`node --check`）→ L2 基准任务（复用 G2 `EvalTask`，候选/父代双索引对比）→ L3 held-out 回归。任一层失败即短路，cost 轴按到达层级/3 计。 |
-| `loop.ts` | `RSILoop`：tick 状态机（propose → gate → evaluate → archive → apply），运行记录（`evolution.rsi-run.v1alpha1`）、状态持久化、`onApplySkill` 写回回调。 |
+| `types.ts` | 循环契约统一出口（纯类型 re-export：`RsiConfig` / `RsiLoopDeps` / `RsiProposal` / `EvaluateInput` 等）。 |
+| `archive.ts` | 纯函数档案算法：Pareto 支配/前沿；真 MAP-Elites 同格精英（`computeCellElites`，passed 变体按 quality/cost/时间竞争）；绝对最优（`bestPassedVariant`）；稳定岛分配（FNV-1a over `kind\|target`，谱系不跳岛）；环状岛迁移计划（`planIslandMigration`）；token-Jaccard novelty；父代权重与排斥重采样（`sampleParentExcluding`）；灵感采样（最优+近期失败+随机，**按质量升序**输出以利用 LLM 近因偏好）；停滞检测；硬上限修剪（`selectPruneVictims`）。 |
+| `sandbox.ts` | `SandboxRunner`：一次性临时目录 + `realpath` 物理边界复验 + 敏感路径拒绝列表（词法层+物理层各查一次）+ 命令白名单（`node`/`git`/`tsc`）+ 选项注入防护（仅放行固定 `node --check` / `tsc --noEmit` 与 `--` 之后参数）+ **TS 类型擦除冒烟**（`stripTypeScriptTypes` → `node --check`）+ unified diff 结构校验。 |
+| `proposer.ts` | 两段式提示（`buildDiagnosisPrompt` → `buildProposalPrompt`）、FIX 模式提示（`buildFixPrompt`）、多提案解析（`parseProposals`）、SEARCH/REPLACE diff 解析与顺序应用（`applySearchReplaceDiff`，唯一匹配 + `EVOLVE-BLOCK` 外只读）、密钥脱敏（`redactSecrets`）、public/private 指标分离展示。 |
+| `evaluator.ts` | `CascadeEvaluator`：L0 静态 → L1 沙箱冒烟（TS/JS/diff）→ L2 基准（优先 `judgeSkillUsefulness` 读内容判效用，候选 vs 父代全文；`null` 时整体回退全量在线池检索评分）→ L3 独立 held-out 回归（`splitTasksDeterministic` 默认切出 30%；DGM 动态第二高分门槛未达时跳过 L3 判分）。cost 轴 = LLM 调用数 + 字符量 + 沙箱次数 + 耗时归一化（0–1）。 |
+| `loop.ts` | `RSILoop`：互斥 tick 状态机（select → 两段式 propose → diff 物化 → 证据/novelty 门禁 → 排斥重采样 → evaluate → archive → apply → maintain）；FIX 模式；写前账本 + 隔离区写回；`approve()` / `rollback()`；`onAfterApply` 钩子（刷新召回 + 触发 G2 复评）。 |
 
 ### 数据模型（`src/types.ts`）
 
-- `EvolutionVariant`（`evolution.variant.v1alpha1`）：`variantId`、`kind`
-  (`skill`|`prompt`|`code`)、`target`、`payload`（变异后全文）、`changesDescription`、
-  `metrics {quality, novelty, cost}`、`status` (`evaluated`|`accepted`|`rejected`|
-  `applied`)、`islandId`、`featureCell`、`evalReport`（层级、通过性、逐任务
-  candidate/parent 分数、原因）、`generation`、`parentId`、`evidenceRefs`、
-  `contentHash`（全量字段哈希，篡改可检测）。
-- `RsiRunRecord`（`evolution.rsi-run.v1alpha1`）：每 tick 一条，含提案数、
-  接受/拒绝数、applied 列表、错误列表、起止时间。**错误也入档**——失败是
-  数据，不是噪音。
-- 状态文件 `rsi/state.json`：tick 计数、代数、停滞计数；运行记录
-  `rsi/runs/<runId>.json`；变异 `variants/<variantId>.json`。
+- `EvolutionVariant`（`evolution.variant.v1alpha1`）：
+  - 基础：`variantId` / `kind` / `target` / `payload`（物化后全文）/ `metrics {quality, novelty, cost}` / `status` / `generation` / `parentId` / `inspirationIds` / `contentHash`。
+  - 防 gaming：`publicMetrics`（粗粒度质量与层级，给 LLM 看）与 `privateMetrics`（精确分、held-out 回归率，仅内部排序）。
+  - 错误侧信道：`artifact { failedTaskIds, errorSummary }`（脱敏后回灌下轮提案）。
+  - 写回安全：`snapshotBefore` / `descriptionBefore` / `appliedAt`；迁移副本 `migrant`。
+- `RsiRunRecord`（`evolution.rsi-run.v1alpha1`）：`fixMode`、`migrated`、`durationMs`、`proposals` / `accepted` / `rejected` / `applied` / `errors`。**错误也入档**。
+- `RsiLoopState`（`rsi/state.json`）：`generation` / `totalTicks` / `bestVariantId` / `bestQuality` / `elites`（featureCell → variantId）。
+- 存储目录：`variants/`、`rsi/state.json`、`rsi/runs/`、`rsi/ledger/`（写前账本）、`rsi/quarantine/`（旧版快照隔离区）。
 
 ## 安全模型
 
 1. **默认关闭**：`rsiEnabled: false`；不创建循环、不注册工具（省每轮 token）。
-2. **默认 observe**：变异只入档，不写回在线 skill；写回必须显式
-   `rsiMode: "skill-only"`。
-3. **写回三通道一致**：store 记录（权威，带审计）→ runtime 注册 → SKILL.md
-   覆盖。任何一层失败不阻断入档。
-4. **沙箱隔离**（借 clowder-ai 四步路径校验 + buildSafeCommand）：候选代码只在
-   一次性目录里存在，执行命令走白名单，argv 拒绝穿越/绝对路径与选项注入，
-   敏感路径词法层+物理层双重拒绝，`realpath` 复验物理边界。
-5. **审计链**：variant 的记录/评估/应用、每 tick 完成全部产生审计事件，
-   只追加，可回溯。
-6. **novelty 门禁**：与档案最小 token-Jaccard 距离 < 0.05 的变异拒收，
-   防重复变异刷档案。
-7. **停滞熔断**：连续 5 个无果 tick 标记 stagnated，提示人工介入。
-8. **硬约束注入**：提案提示词中固定注入「不得改动受保护路径、不得引入
-   网络调用、必须保持接口兼容」等约束（`DEFAULT_HARD_CONSTRAINTS`）。
-
-## 出发点与致谢
-
-- **OpenEvolve（AlphaEvolve 开源实现）**：MAP-Elites feature grid、岛屿进化、
-  级联评估（快速验证→性能→全面）、失败个体保留、checkpoint/恢复思想。
-- **clowder-ai**：沙箱路径边界校验（symlink-safe realpath 二次复验）、
-  「记忆即档案」的持久化纪律、失败也入档。
-- **DSH 自身 G2 评测**：L2/L3 任务集直接复用 `EvalTask` 格式与
-  `loadEvalTasksIfExists` 装配，评测口径与 skill 晋升一致。
+2. **三种应用模式**：
+   - `observe`（默认）：只入档不写回；
+   - `skill-only`：通过全部级联评估的 skill 变体自动写回；
+   - `supervised`：通过后保持 `accepted`，等待人工 `/evolution rsi approve <id>`。
+3. **可恢复写回（clowder 账本 + 隔离区）**：写回前把旧版 content/description
+   存入 `rsi/quarantine/`，账本先落 `pending`；同步 description 并重置
+   `evalStatus: "pending-eval"` 触发 G2 复评；runtime 注册先 dispose 旧句柄再
+   注册新版；任一步失败落 `aborted` 且**不标 applied**；`/evolution rsi rollback
+   <id>` 一键还原。候选 frontmatter `name` 必须等于 `target`（防 skill 名劫持）。
+4. **评估效度与防 gaming**：
+   - L2 与 L3 使用**不相交**任务子集（或独立 held-out 文件），杜绝同题泄漏；
+   - 优先 LLM 阅读内容判真实效用，而非仅看 skill 名字能否被 BM25 命中；
+   - 检索回退使用全量在线索引，候选与父代在同一竞争池比较；
+   - 提案提示明确禁止堆砌 benchmark 关键词，且不向 LLM 暴露私有精确指标。
+5. **沙箱隔离**：候选代码只在一次性目录中静态解析（TS 类型擦除后 `node --check`，
+   不执行候选代码本身）；敏感路径双重拒绝；选项注入防护。
+6. **证据门禁**：提案若附带 `evidenceRefs`，写入前经 `verifyEvidenceRefs`
+   做路径 + 行区间 sha256 硬校验。
+7. **停滞与容量有界**：连续 5 个无果 tick 标记 stagnated 并切换探索目标；
+   档案默认上限 200，`applied` 与 `bestVariantId` 硬保护，其余按质量淘汰。
+8. **审计链**：variant 的记录/评估/应用、账本状态、每 tick 完成全部产生审计事件。
 
 ## 已知边界
 
-- 提案质量取决于子代理；无 subagent 服务时 tick 记录错误并空转（不崩溃）。
-- L2/L3 任务集为空时评估退化为 L0+L1（语法/静态），quality 轴区分度下降。
-- 单进程内循环；无分布式评估。档案容量默认 200，超限修剪最弱非 applied 变体。
-- `code` 类变异目前只做静态/冒烟评估，不自动写回工作区文件（写回永远需要
-  人类显式操作或未来的受控通道）。
+- 提案与判分质量取决于子代理与 LLM judge；无 subagent 服务时 tick 记录错误
+  并空转（不崩溃），评估回退到检索评分。
+- 评测任务集为空时 fail-closed 拒绝所有变体（不凭空虚标 quality）。
+- `DSH SubagentResult` 不暴露精确 token usage，cost 轴使用 LLM 调用次数 +
+  字符量 + 耗时归一化估算。
+- 单进程内循环；档案在单机 `storageRoot` 下按工作区隔离。
+- `code` 与 `prompt` 类变异只评估与入档，不自动写回工作区文件（刻意保留的
+  人工边界）。
 
-## 后续路线（v2.3 候选，源自 clowder-ai 分析报告 8 条机制）
+## 后续路线（记忆侧强化，源自 clowder-ai 分析报告）
 
-完整分析见 `reports/clowder-analysis.md`（含文件路径+行号+代码摘录）。按
-价值/成本排序的候选移植：
-
-1. **渐进式 FTS 放松 + 锚点快速路径**（报告 §4.3，约 87 行可直移）——
-   召回对中文 fact 的 AND→OR 渐进放松，命中率高且成本低。
-2. **四分支贝叶斯消费先验 + 宪法级免疫**（§4.4）——skill 排序加入消费
-   信号；"用户要求记住的规则"永不因行为信号沉底。
-3. **单写者队列**（§4.2，约 20 行）——store 写入 FIFO 化，哈希校验进队后
-   重算，防并发撕裂。
-4. **注入预算分层丢弃 + 提示注入消毒**（§6）——固定丢弃顺序 + 控制字符/
-   标记伪造消毒三正则，可直接复用。
-5. **写时矛盾检测**（§4.5，建议制不自动执行）——与"只审计"哲学同构。
-6. **摘要压实四重防护**（§4.7）——若未来做上下文压实，照搬水位线/覆盖
-   校验/CAS/抑制栅栏。
-7. **worktree 声明制生命周期**（§4.8）——自动动作只做可恢复移动（隔离），
-   删除永远显式人工 + 事务账本。
-
-沙箱侧已落地的部分：双重 realpath + 拒绝列表 + `--` 分隔符（见上）。
+RSI 闭环本身的 P0/P1/P2 已全部落地。记忆侧候选机制见
+`reports/clowder-analysis.md` §4：渐进式 FTS 放松、四分支贝叶斯消费先验 +
+宪法级免疫、单写者 FIFO 队列、注入预算分层丢弃与消毒、写时矛盾检测（建议制）、
+摘要压实四重防护、worktree 声明制生命周期。

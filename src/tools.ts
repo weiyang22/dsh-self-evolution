@@ -876,8 +876,19 @@ export function registerTools(
               return [{ type: "text", text: lines.join("\n") }];
             },
           },
-          async execute() {
-            const result = await loop.tick();
+          async execute(_args, exec: ToolRunContext) {
+            const agent = exec.agent;
+            const result = await loop.tick(undefined, {
+              ...(agent
+                ? {
+                    agent,
+                    experimentId: workspaceExperimentId(agent),
+                    ...(agent.session.header.cwd
+                      ? { workspaceRoot: agent.session.header.cwd }
+                      : {}),
+                  }
+                : {}),
+            });
             return {
               run_id: result.run.runId,
               tick_index: result.run.tickIndex,
@@ -966,12 +977,12 @@ export function registerTools(
         defineTool({
           name: "evolution_sandbox_test",
           description:
-            "Run a whitelisted command (node --check, tsc --noEmit, node script.js) inside an isolated RSI sandbox directory. Candidate code/skill artifacts are materialized there first; the sandbox is always torn down afterwards. Use it to syntax-check or smoke-test a proposed change before recording it as a variant.",
+            "Run a whitelisted command inside an isolated RSI sandbox directory: `node --check <file.js>` (JS syntax), `node <script.js>` (smoke-run a JS candidate), `tsc --noEmit <file.ts>` (TypeScript check, when tsc is installed), or `git <subcommand>`. Options starting with '-' are rejected outside the fixed `--check` / `--noEmit` forms; sensitive paths (.env*, *.pem, *.key, id_rsa*, .git/, secrets/) are denied. The sandbox is always torn down afterwards.",
           parameters: {
             command: {
               type: "string",
               required: true,
-              description: "Executable base name, e.g. node or tsc (whitelisted).",
+              description: "Executable base name (whitelisted: node, git, tsc).",
             },
             args: {
               type: "array",
@@ -1038,9 +1049,9 @@ export function registerTools(
               return sandbox.runCommand(dir, command, argv);
             });
             return {
-              exit_code: r.exitCode ?? -1,
+              exit_code: r.blocked ? -1 : (r.exitCode ?? -1),
               stdout: r.stdout,
-              stderr: r.stderr,
+              stderr: r.blocked ? `blocked: ${r.blocked}` : r.stderr,
               duration_ms: r.durationMs,
             };
           },

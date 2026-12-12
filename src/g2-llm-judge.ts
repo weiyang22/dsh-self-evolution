@@ -13,21 +13,36 @@
  * 返回 null 表示「本次判分不可用」）。
  */
 
+export interface JudgeRunHandle {
+  result: Promise<{ output: Array<{ type: string; text?: string }>; stopReason: string }>;
+  dispose: () => Promise<void> | void;
+}
+
+export interface JudgeStartOpts {
+  label: string;
+  prompt: Array<{ type: "text"; text: string }>;
+  parent: unknown;
+  signal: AbortSignal;
+  maxDepth: number;
+  toolFilter?: { allow: string[] };
+}
+
 /** 评测用 subagent 接缝（与 reflector 同源，duck-type 避免硬依赖）。 */
 export interface JudgeSeam {
-  // duck-type SubagentRuntime：start(provider, opts) → { result, dispose }
+  /**
+   * 真实 DSH SubagentRuntime 只有 `startActivation`（v2.2 修复：旧版只调
+   * `start`，生产环境永远抛 TypeError 并静默回退检索评分）；同时保留
+   * `start(provider, opts)` 以兼容既有 mock 与旧宿主。
+   */
   subagents: {
-    start(
+    start?(
       provider: string,
-      opts: {
-        label: string;
-        prompt: Array<{ type: "text"; text: string }>;
-        parent: unknown;
-        signal: AbortSignal;
-        maxDepth: number;
-        toolFilter?: { allow: string[] };
-      },
-    ): Promise<{ result: Promise<{ output: Array<{ type: string; text?: string }>; stopReason: string }>; dispose: () => Promise<void> | void }>;
+      opts: JudgeStartOpts,
+    ): Promise<JudgeRunHandle>;
+    startActivation?(opts: JudgeStartOpts & {
+      provider: string;
+      delivery?: "caller";
+    }): Promise<JudgeRunHandle>;
   };
   /** 父会话/agent（subagent 挂靠点）。 */
   parent: unknown;
@@ -72,18 +87,27 @@ export async function judgeSkillUsefulness(
     "{GUIDANCE}",
     () => guidance.slice(0, MAX_GUIDANCE_CHARS),
   );
-  let run: Awaited<
-    ReturnType<JudgeSeam["subagents"]["start"]>
-  > | undefined;
+  let run: JudgeRunHandle | undefined;
   try {
-    run = await seam.subagents.start("spawn", {
+    const opts: JudgeStartOpts = {
       label: "evolution-g2-judge",
       prompt: [{ type: "text", text: prompt }],
       parent: seam.parent,
       signal: seam.signal,
       maxDepth: 1,
       toolFilter: { allow: [] },
-    });
+    };
+    if (typeof seam.subagents.startActivation === "function") {
+      run = await seam.subagents.startActivation({
+        ...opts,
+        provider: "spawn",
+        delivery: "caller",
+      });
+    } else if (typeof seam.subagents.start === "function") {
+      run = await seam.subagents.start("spawn", opts);
+    } else {
+      throw new Error("subagent runtime has neither startActivation nor start");
+    }
     // 超时兜底：subagent 挂起（provider 卡住 / result 永不 settle）时不让
     // 后台评测永久卡死（skill 会停在 pending-eval 且无日志）。
     const result = await Promise.race([

@@ -66,7 +66,7 @@ import {
   scopedEvalTasksPath,
   type EvalTask,
 } from "./g2-provider.js";
-import { judgeSkillUsefulness } from "./g2-llm-judge.js";
+import { judgeSkillUsefulness, type JudgeSeam } from "./g2-llm-judge.js";
 import { ingestWorkspaceOutcomes, selectCreditedSkills } from "./outcomes.js";
 import { OpenAICompatibleEmbedder, type Embedder } from "./embedder.js";
 import { VectorIndex } from "./vector-index.js";
@@ -247,7 +247,8 @@ const Config = z.object({
   rsiEnabled: z.boolean().default(false),
   /**
    * RSI 模式：observe（默认，变异只入档不写回）| skill-only（通过
-   * 评测的 skill 变体写回在线 skill 注册与 SKILL.md）。
+   * 评测的 skill 变体写回在线 skill 注册与 SKILL.md）|
+   * supervised（通过后等待 /evolution rsi approve <id> 人工批准）。
    */
   rsiMode: z.string().default("observe"),
   /** 每 tick 最多提案数。默认 2。 */
@@ -261,6 +262,14 @@ const Config = z.object({
   rsiNoveltyThreshold: z.number().min(0).max(1).default(0.05),
   /** RSI 提案子代理 provider。默认 spawn。 */
   rsiProvider: z.string().default("spawn"),
+  /** 进化岛数量（MAP-Elites 多岛）。默认 3。 */
+  rsiIslands: z.number().min(1).max(16).default(3),
+  /** 是否要求严格优于父代才接受变体。默认 true。 */
+  rsiRequireImprovement: z.boolean().default(true),
+  /** 未提供独立 held-out 文件时，从评测集切出的回归集比例（0-0.5）。默认 0.3。 */
+  rsiHeldoutRatio: z.number().min(0).max(0.5).default(0.3),
+  /** 岛间迁移间隔（每 N 代一次；0 = 关闭迁移）。默认 10。 */
+  rsiMigrationInterval: z.number().min(0).default(10),
 });
 
 /**
@@ -310,6 +319,10 @@ export interface SelfEvolutionConfig {
   rsiMaxVariants: number;
   rsiNoveltyThreshold: number;
   rsiProvider: string;
+  rsiIslands: number;
+  rsiRequireImprovement: boolean;
+  rsiHeldoutRatio: number;
+  rsiMigrationInterval: number;
 }
 /** Model guidance that keeps evolution features behind natural-language use. */
 export const EVOLUTION_USAGE_GUIDANCE = [
@@ -547,26 +560,26 @@ export function apply(
   });
 
   // ─── v2.2 RSI 进化循环（默认关闭）──────────────────────────────────
-  // 架构出处：变异档案 + 多目标保留借 OpenEvolve（MAP-Elites/Pareto/
-  // 级联评估）；「失败也是数据」与沙箱隔离借 clowder-ai；记忆复用本
-  // 插件既有 Recall 索引。默认 observe 模式——只入档不写回，写回必须
-  // 显式 rsiMode: "skill-only"。
+  // 架构出处：变异档案 + 多目标保留 + 真 MAP-Elites/岛迁移借 OpenEvolve；
+  // 两段式诊断与动态门槛借 DGM；rejection sampling / FIX 模式借
+  // ShinkaEvolve；沙箱隔离、写前账本与隔离区借 clowder-ai。
   const rsiSandbox = new SandboxRunner();
+  const rsiController = new AbortController();
   let rsiLoop: RSILoop | undefined;
   if (config.rsiEnabled) {
-    // L2/L3 任务集懒加载：apply() 必须保持同步（DSH 插件约定），先以
-    // 空数组占位、后台填充——evaluator 在 evaluate() 时才读同一引用。
-    const rsiTasks: EvalTask[] = [];
-    void loadEvalTasksIfExists(defaultEvalTasksPath(config.storageRoot))
-      .then((tasks) => {
-        rsiTasks.push(...tasks);
-      })
-      .catch((err: unknown) => {
-        // eslint-disable-next-line no-console
-        console.warn(
-          `[self-evolution] rsi task load failed: ${(err as Error).message}`,
-        );
-      });
+    const rsiSubagents = ctx.get("subagents");
+    // 任务集惰性缓存：首次 evaluate 时才读盘（per-scope 优先，全局回退），
+    // 彻底消除启动异步 push 的竞态；L2/L3 由 evaluator 确定性切分。
+    let rsiTasksCache: Promise<EvalTask[]> | undefined;
+    const loadRsiTasks = (): Promise<EvalTask[]> => {
+      rsiTasksCache ??= loadEvalTasksIfExists(defaultEvalTasksPath(config.storageRoot)).catch(
+        (err: unknown) => {
+          ctx.logger.warn(`[self-evolution] rsi task load failed: ${(err as Error).message}`);
+          return [];
+        },
+      );
+      return rsiTasksCache;
+    };
     const skillsSeam = ctx.get("skills") as
       | {
           register(registration: {
@@ -577,68 +590,148 @@ export function apply(
           }): () => void;
         }
       | undefined;
+    const rsiMode =
+      config.rsiMode === "skill-only" || config.rsiMode === "supervised"
+        ? config.rsiMode
+        : "observe";
     rsiLoop = new RSILoop({
       store,
       recall,
       sandbox: rsiSandbox,
-      evaluator: new CascadeEvaluator({
-        buildIndex: (overrides) => {
-          const r = new Recall();
-          r.index(
-            [],
-            overrides.map((o, i) => ({
-              skillId: `rsi-eval-${i}`,
-              name: o.name,
-              description: "",
-              content: o.content,
-              contentHash: "",
-              createdAt: new Date(0).toISOString(),
-              updatedAt: new Date(0).toISOString(),
-              schemaVersion: "evolution.skill.v1alpha1",
-            })) as unknown as import("./types.js").EvolutionSkill[],
-          );
-          return r;
+      evaluator: new CascadeEvaluator(
+        {
+          // 全量竞争池：全部 facts + 全部在线 skills（同名替换为候选），
+          // 修复旧版只索引单个 override 导致 baseline 恒 0 的缺陷。
+          buildIndex: async (overrides) => {
+            const [facts, skills] = await Promise.all([
+              store.listFacts({ limit: 0 }),
+              store.listSkills({ limit: 0 }),
+            ]);
+            const overrideMap = new Map(overrides.map((o) => [o.name, o.content]));
+            const merged = skills.map((s) =>
+              overrideMap.has(s.name)
+                ? { ...s, content: overrideMap.get(s.name)!, evalStatus: "verified" as const }
+                : s,
+            );
+            const known = new Set(skills.map((s) => s.name));
+            for (const o of overrides) {
+              if (known.has(o.name)) continue;
+              merged.push({
+                skillId: `rsi-eval-${o.name}`,
+                name: o.name,
+                description: "",
+                content: o.content,
+                invocation: { modelInvocable: true, userInvocable: false },
+                sourceFactIds: [],
+                schemaVersion: "evolution.skill.v1alpha1",
+                contentHash: "",
+                source: "rsi-eval-override",
+                createdAt: new Date(0).toISOString(),
+                evidenceRefs: [],
+                hardConstraints: [],
+                evalStatus: "verified",
+                utility: { ewma: 0, samples: 0, lastUpdatedAt: new Date(0).toISOString() },
+                followMisses: 0,
+              });
+            }
+            const r = new Recall();
+            r.index(facts, merged);
+            return r;
+          },
+          sandbox: rsiSandbox,
+          tasks: loadRsiTasks,
         },
-        sandbox: rsiSandbox,
-        tasks: rsiTasks,
-        heldoutTasks: rsiTasks,
-      }),
+        {
+          requireImprovement: config.rsiRequireImprovement,
+          regressionTolerance: 0,
+          smokeCheck: true,
+          heldoutRatio: config.rsiHeldoutRatio,
+        },
+      ),
       config: {
-        mode: config.rsiMode === "skill-only" ? "skill-only" : "observe",
+        mode: rsiMode,
         maxVariants: config.rsiMaxVariants,
-        islands: 3,
+        islands: config.rsiIslands,
         proposalsPerTick: config.rsiProposalsPerTick,
-        requireImprovement: true,
+        requireImprovement: config.rsiRequireImprovement,
         noveltyThreshold: config.rsiNoveltyThreshold,
         provider: config.rsiProvider,
+        migrationInterval: config.rsiMigrationInterval,
       },
+      ...(rsiSubagents ? { subagents: rsiSubagents } : {}),
+      signal: rsiController.signal,
+      judgeFactory: (agent) =>
+        agent && rsiSubagents
+          ? (query, guidance) =>
+              judgeSkillUsefulness(
+                {
+                  subagents: rsiSubagents as unknown as JudgeSeam["subagents"],
+                  parent: agent,
+                  signal: rsiController.signal,
+                },
+                query,
+                guidance,
+              )
+          : undefined,
       onApplySkill: async (name) => {
-        // skill-only 写回通道：store 记录是权威（loop 已
-        // updateSkillContent），这里刷新 runtime 注册 + 覆盖 SKILL.md。
+        // 写回通道：store 记录是权威（loop 已 updateSkillContent）。
+        // 这里先 dispose 旧 runtime 注册（防重名泄漏），再注册新版 + 覆盖 SKILL.md。
         const all = await store.listSkills({ limit: 0 });
         const skill = all.find((s) => s.name === name);
         if (!skill) return false;
+        await skillRegistry.retire(skill.skillId, skill.name);
         let applied = false;
         if (skillsSeam) {
           try {
-            skillsSeam.register({
+            const dispose = skillsSeam.register({
               name: skill.name,
               description: skill.description,
               content: skill.content,
               invocation: { modelInvocable: true, userInvocable: false },
             });
+            skillRegistry.track(skill.skillId, {
+              name: skill.name,
+              ...(typeof dispose === "function" ? { dispose } : {}),
+            });
             applied = true;
           } catch {
-            // 宿主侧拒绝（如重名）不阻断——store 已记 applied。
+            // 宿主侧拒绝不阻断磁盘通道，但记录日志。
+            ctx.logger.warn(`[self-evolution] rsi runtime re-register failed for ${name}`);
           }
         }
         try {
-          await writeSkillMarkdown(skillsRoot, skill.name, skill.content);
+          const md = skill.content.trimStart().startsWith("---")
+            ? skill.content
+            : renderSkillMarkdown({
+                name: skill.name,
+                description: skill.description,
+                content: skill.content,
+                invocation: skill.invocation,
+                sourceFactIds: skill.sourceFactIds,
+                evidenceRefs: skill.evidenceRefs,
+              });
+          await writeSkillMarkdown(skillsRoot, skill.name, md);
           applied = true;
-        } catch {
-          // 落盘失败不阻断。
+        } catch (err) {
+          ctx.logger.warn(`[self-evolution] rsi SKILL.md write failed for ${name}: ${(err as Error).message}`);
         }
         return applied;
+      },
+      onAfterApply: async (name, agent) => {
+        // 写回/回滚后刷新召回索引；若 evalStatus 被重置为 pending-eval，
+        // 自动入队 G2 复评，形成「RSI 写回 → G2 复验 → 可见性收敛」闭环。
+        const skills = await store.listSkills({ limit: 0 });
+        const updated = skills.find((s) => s.name === name);
+        if (!updated) return;
+        const [facts, allSkills] = await Promise.all([
+          store.listFacts({ limit: 0 }),
+          store.listSkills({ limit: 0 }),
+        ]);
+        recall.index(facts, allSkills);
+        await stalenessIndex.refreshFromStore(store);
+        if ((updated.evalStatus ?? "verified") === "pending-eval") {
+          enqueueG2Eval(ctx, store, recall, skillRegistry, skillsRoot, updated.skillId, config, agent, vectorIndex);
+        }
       },
     });
   }
@@ -689,7 +782,20 @@ export function apply(
           defaultExperimentId: invocation.agent
             ? workspaceExperimentId(invocation.agent)
             : config.defaultExperimentId,
-          ...(rsiLoop ? { rsiLoop } : {}),
+          ...(rsiLoop
+            ? {
+                rsiLoop,
+                rsiSession: {
+                  ...(invocation.agent ? { agent: invocation.agent } : {}),
+                  ...(invocation.agent
+                    ? { experimentId: workspaceExperimentId(invocation.agent) }
+                    : {}),
+                  ...(invocation.agent?.session.header.cwd
+                    ? { workspaceRoot: invocation.agent.session.header.cwd }
+                    : {}),
+                },
+              }
+            : {}),
         } satisfies CommandDeps,
         invocation.rawInput,
       );
@@ -987,6 +1093,7 @@ export function apply(
 
   ctx.effect(function* () {
     yield async () => {
+      rsiController.abort(new Error("self-evolution plugin disposed"));
       for (const controller of [...reflectionControllers, ...g2Controllers]) {
         controller.abort(new Error("self-evolution plugin disposed"));
       }

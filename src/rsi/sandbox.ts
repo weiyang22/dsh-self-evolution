@@ -54,6 +54,7 @@ export interface SandboxCommandResult {
 const COMMAND_ALLOWLIST: ReadonlySet<string> = new Set([
   "node",
   "git",
+  "tsc",
 ]);
 
 /**
@@ -106,7 +107,9 @@ function assertSafeArgv(argv: string[]): void {
 function assertNoOptionInjection(command: string, argv: string[]): void {
   const fixedNodeCheck =
     command === "node" && argv.length >= 1 && argv[0] === "--check";
-  if (fixedNodeCheck) return;
+  const fixedTscNoEmit =
+    command === "tsc" && argv.length >= 1 && argv[0] === "--noEmit";
+  if (fixedNodeCheck || fixedTscNoEmit) return;
   let afterSeparator = false;
   for (const arg of argv) {
     if (arg === "--") {
@@ -266,5 +269,66 @@ export class SandboxRunner {
     fileName: string,
   ): Promise<SandboxCommandResult> {
     return this.runCommand(sandboxDir, "node", ["--check", fileName]);
+  }
+
+  /**
+   * TypeScript 候选冒烟（P0 修复：原实现硬编码 candidate.js + node --check，
+   * 任何 TS 类型注解都会被误判为语法错误）：
+   *  1. 用 Node ≥22.13 内置 `node:module.stripTypeScriptTypes` 在进程内擦除
+   *     类型（strip → transform 兜底，支持 enum/namespace），**不执行候选代码**；
+   *  2. 把擦除后的 JS 写入沙箱跑 `node --check` 做真实语法解析；
+   *  3. 运行时不支持 stripTypeScriptTypes 时回退到沙箱内 `tsc --noEmit`。
+   */
+  async typecheckCandidate(
+    sandboxDir: string,
+    fileName: string,
+  ): Promise<SandboxCommandResult> {
+    const { readFile } = await import("node:fs/promises");
+    const full = path.join(sandboxDir, fileName);
+    const source = await readFile(full, "utf-8");
+    try {
+      const mod = (await import("node:module")) as unknown as {
+        stripTypeScriptTypes?: (code: string, opts?: { mode?: "strip" | "transform" }) => string;
+      };
+      if (typeof mod.stripTypeScriptTypes === "function") {
+        let js: string;
+        try {
+          js = mod.stripTypeScriptTypes(source, { mode: "strip" });
+        } catch {
+          js = mod.stripTypeScriptTypes(source, { mode: "transform" });
+        }
+        const strippedName = "candidate.stripped.mjs";
+        await this.writeCandidate(sandboxDir, strippedName, js);
+        return await this.syntaxCheck(sandboxDir, strippedName);
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        exitCode: 1,
+        stdout: "",
+        stderr: `TypeScript syntax error: ${(err as Error).message}`,
+        timedOut: false,
+        durationMs: 0,
+      };
+    }
+    // 旧运行时回退：tsc --noEmit（仅做类型/语法检查，不产物）。
+    return this.runCommand(sandboxDir, "tsc", ["--noEmit", fileName]);
+  }
+
+  /**
+   * Unified diff 结构校验（code 补丁无基线文件时的 L1 兜底）：
+   * 必须有 ---/+++ 头与至少一个 @@ hunk，不得含合并冲突标记。
+   */
+  static checkUnifiedDiff(payload: string): { ok: boolean; reason: string } {
+    if (/^(<{7}|={7}|>{7})/m.test(payload)) {
+      return { ok: false, reason: "unresolved merge conflict markers" };
+    }
+    if (!/^---\s+\S/m.test(payload) || !/^\+\+\+\s+\S/m.test(payload)) {
+      return { ok: false, reason: "missing ---/+++ file headers" };
+    }
+    if (!/^@@\s+-\d+/m.test(payload)) {
+      return { ok: false, reason: "missing @@ hunk header" };
+    }
+    return { ok: true, reason: "unified diff structure ok" };
   }
 }
