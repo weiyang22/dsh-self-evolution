@@ -40,6 +40,9 @@ skill、修改提案和审计事件持久化到本地，并在后续对话中按
   （快照 + 隔离区 + 写前账本写回，自动触发 G2 复评）、`supervised`（人工
   `/evolution rsi approve`），支持一键 `/evolution rsi rollback`。
   详见 **[docs/rsi-design.md](./docs/rsi-design.md)**。
+- **可追溯的设计记录**：`reports/` 收录 v2.2 → v2.4 的研究简报、三个参考项目
+  机制拆解、clowder 沙箱分析、升级设计与 owner review —— CHANGELOG 与设计文档
+  中引用的每一份报告都在仓库内，可直接核对结论来源。
 - **可选 SQLite 后端**：`storageBackend: "sqlite"` 切换到 node:sqlite
   （零 native 依赖），事务写入 + 单文件存储，适合大记忆库。
 - **G2 LLM 判分**：skill 评测用 LLM 阅读 skill 内容对任务的真实效用（而非
