@@ -150,6 +150,8 @@ dsh plugin --profile <profile名> add "$(pwd)"
 | `rsiExecArgs` | `[]` | 命令参数（如 `["-m","pytest","-q"]`）。 |
 | `rsiExecExtensions` | `[]` | 触发执行的扩展名列表（如 `[".py",".ts"]`）；留空则对全部 code 变体使用默认命令。 |
 | `rsiExecTimeoutMs` | `120000` | 单次执行超时（毫秒）。 |
+| `dailyBudgetUsd` | `0.5` | 每日 LLM 预算（USD，0 = 不限制），反射与 RSI tick 共用硬熔断。 |
+| `dailyMaxCalls` | `100` | 每日最大 LLM 调用次数（0 = 不限制），反射与 RSI tick 共用硬熔断。 |
 
 记忆按工作区路径哈希自动隔离：同一项目的新对话复用记忆，其他项目不可见。
 

@@ -2,123 +2,837 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:dsh:self-evolution:schemas:v1alpha1",
   "title": "self-evolution-v1alpha1",
-  "description": "Persisted record formats for dsh-self-evolution.",
+  "description": "Persisted record formats for dsh-self-evolution (v2.4.2 complete sync with src/types.ts).",
   "oneOf": [
-    { "$ref": "#/definitions/fact" },
-    { "$ref": "#/definitions/skill" },
-    { "$ref": "#/definitions/modification" },
-    { "$ref": "#/definitions/auditEvent" }
+    {
+      "$ref": "#/definitions/fact"
+    },
+    {
+      "$ref": "#/definitions/skill"
+    },
+    {
+      "$ref": "#/definitions/modification"
+    },
+    {
+      "$ref": "#/definitions/outcome"
+    },
+    {
+      "$ref": "#/definitions/auditEvent"
+    },
+    {
+      "$ref": "#/definitions/variant"
+    },
+    {
+      "$ref": "#/definitions/rsiRun"
+    }
   ],
   "definitions": {
     "evidenceRef": {
       "type": "object",
-      "required": ["path", "startLine", "endLine", "sha256"],
+      "required": [
+        "path",
+        "startLine",
+        "endLine",
+        "sha256"
+      ],
       "additionalProperties": false,
       "properties": {
-        "path": { "type": "string", "minLength": 1 },
-        "startLine": { "type": "integer", "minimum": 1 },
-        "endLine": { "type": "integer", "minimum": 1 },
-        "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
-        "symbol": { "type": "string" }
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "startLine": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "endLine": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "symbol": {
+          "type": "string"
+        }
       }
     },
-    "contentHash": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" },
-    "hardConstraints": { "type": "array", "items": { "type": "string", "minLength": 1 } },
-    "fact": {
+    "contentHash": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "hardConstraints": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "skillUtility": {
       "type": "object",
-      "required": ["factId", "experimentId", "subject", "statement", "tags", "schemaVersion", "contentHash", "source", "createdAt", "evidenceRefs", "supersedes", "hardConstraints"],
+      "required": [
+        "ewma",
+        "samples",
+        "lastUpdatedAt"
+      ],
       "additionalProperties": false,
       "properties": {
-        "factId": { "type": "string", "pattern": "^fact_[A-Za-z0-9-]+$" },
-        "experimentId": { "type": "string", "minLength": 1 },
-        "subject": { "type": "string", "minLength": 1 },
-        "statement": { "type": "string", "minLength": 1 },
-        "tags": { "type": "array", "items": { "type": "string" } },
-        "schemaVersion": { "const": "evolution.fact.v1alpha1" },
-        "contentHash": { "$ref": "#/definitions/contentHash" },
-        "source": { "type": "string", "minLength": 1 },
-        "sourceUri": { "type": "string" },
-        "createdAt": { "type": "string", "format": "date-time" },
-        "evidenceRefs": { "type": "array", "minItems": 1, "items": { "$ref": "#/definitions/evidenceRef" } },
-        "supersedes": { "type": "array", "items": { "type": "string" } },
-        "hardConstraints": { "$ref": "#/definitions/hardConstraints" }
+        "ewma": {
+          "type": "number"
+        },
+        "samples": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "lastUpdatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    },
+    "variantMetrics": {
+      "type": "object",
+      "required": [
+        "quality",
+        "novelty",
+        "cost"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "quality": {
+          "type": "number"
+        },
+        "novelty": {
+          "type": "number"
+        },
+        "cost": {
+          "type": "number"
+        }
+      }
+    },
+    "evalReport": {
+      "type": "object",
+      "required": [
+        "level",
+        "passed",
+        "results",
+        "metrics",
+        "reason"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "level": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "passed": {
+          "type": "boolean"
+        },
+        "results": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "taskId",
+              "candidateScore",
+              "parentScore"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "taskId": {
+                "type": "string"
+              },
+              "candidateScore": {
+                "type": "number"
+              },
+              "parentScore": {
+                "type": "number"
+              }
+            }
+          }
+        },
+        "metrics": {
+          "type": "object"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "failedTaskIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "scoringMode": {
+          "enum": [
+            "llm-judge",
+            "retrieval",
+            "execution"
+          ]
+        }
+      }
+    },
+    "fact": {
+      "type": "object",
+      "required": [
+        "factId",
+        "experimentId",
+        "subject",
+        "statement",
+        "tags",
+        "schemaVersion",
+        "contentHash",
+        "source",
+        "createdAt",
+        "evidenceRefs",
+        "supersedes",
+        "hardConstraints"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "factId": {
+          "type": "string",
+          "pattern": "^fact_[A-Za-z0-9-]+$"
+        },
+        "experimentId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "subject": {
+          "type": "string",
+          "minLength": 1
+        },
+        "statement": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "schemaVersion": {
+          "const": "evolution.fact.v1alpha1"
+        },
+        "contentHash": {
+          "$ref": "#/definitions/contentHash"
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sourceUri": {
+          "type": "string"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "evidenceRefs": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/definitions/evidenceRef"
+          }
+        },
+        "supersedes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "hardConstraints": {
+          "$ref": "#/definitions/hardConstraints"
+        }
       }
     },
     "skill": {
       "type": "object",
-      "required": ["skillId", "experimentId", "name", "description", "content", "invocation", "schemaVersion", "contentHash", "source", "sourceFactIds", "createdAt", "evidenceRefs", "hardConstraints"],
+      "required": [
+        "skillId",
+        "experimentId",
+        "name",
+        "description",
+        "content",
+        "invocation",
+        "schemaVersion",
+        "contentHash",
+        "source",
+        "sourceFactIds",
+        "createdAt",
+        "evidenceRefs",
+        "hardConstraints"
+      ],
       "additionalProperties": false,
       "properties": {
-        "skillId": { "type": "string", "pattern": "^skill_[A-Za-z0-9-]+$" },
-        "experimentId": { "type": "string", "minLength": 1 },
-        "name": { "type": "string", "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$" },
-        "description": { "type": "string", "minLength": 1 },
-        "content": { "type": "string", "minLength": 1 },
+        "skillId": {
+          "type": "string",
+          "pattern": "^skill_[A-Za-z0-9-]+$"
+        },
+        "experimentId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1
+        },
         "invocation": {
           "type": "object",
-          "required": ["modelInvocable", "userInvocable"],
+          "required": [
+            "modelInvocable",
+            "userInvocable"
+          ],
           "additionalProperties": false,
           "properties": {
-            "modelInvocable": { "type": "boolean" },
-            "userInvocable": { "type": "boolean" }
+            "modelInvocable": {
+              "type": "boolean"
+            },
+            "userInvocable": {
+              "type": "boolean"
+            }
           }
         },
-        "schemaVersion": { "const": "evolution.skill.v1alpha1" },
-        "contentHash": { "$ref": "#/definitions/contentHash" },
-        "source": { "type": "string", "minLength": 1 },
-        "sourceUri": { "type": "string" },
-        "sourceFactIds": { "type": "array", "minItems": 1, "items": { "type": "string" } },
-        "createdAt": { "type": "string", "format": "date-time" },
-        "evidenceRefs": { "type": "array", "minItems": 1, "items": { "$ref": "#/definitions/evidenceRef" } },
-        "hardConstraints": { "$ref": "#/definitions/hardConstraints" }
+        "schemaVersion": {
+          "const": "evolution.skill.v1alpha1"
+        },
+        "contentHash": {
+          "$ref": "#/definitions/contentHash"
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sourceUri": {
+          "type": "string"
+        },
+        "sourceFactIds": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string"
+          }
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "evidenceRefs": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/definitions/evidenceRef"
+          }
+        },
+        "hardConstraints": {
+          "$ref": "#/definitions/hardConstraints"
+        },
+        "evalStatus": {
+          "enum": [
+            "pending-eval",
+            "verified",
+            "tombstoned"
+          ]
+        },
+        "evaluatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "utility": {
+          "$ref": "#/definitions/skillUtility"
+        },
+        "followMisses": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "supersedes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
       }
     },
     "modification": {
       "type": "object",
-      "required": ["modificationId", "experimentId", "targetPath", "proposedChange", "status", "schemaVersion", "contentHash", "source", "createdAt", "evidenceRefs", "hardConstraints", "protectedPathCheck"],
+      "required": [
+        "modificationId",
+        "experimentId",
+        "targetPath",
+        "proposedChange",
+        "status",
+        "schemaVersion",
+        "contentHash",
+        "source",
+        "createdAt",
+        "evidenceRefs",
+        "hardConstraints",
+        "protectedPathCheck"
+      ],
       "additionalProperties": false,
       "properties": {
-        "modificationId": { "type": "string", "pattern": "^mod_[A-Za-z0-9-]+$" },
-        "experimentId": { "type": "string", "minLength": 1 },
-        "targetPath": { "type": "string", "minLength": 1 },
-        "proposedChange": { "type": "string" },
-        "status": { "enum": ["proposed", "applied", "rejected"] },
-        "schemaVersion": { "const": "evolution.modification.v1alpha1" },
-        "contentHash": { "$ref": "#/definitions/contentHash" },
-        "source": { "type": "string", "minLength": 1 },
-        "sourceUri": { "type": "string" },
-        "createdAt": { "type": "string", "format": "date-time" },
-        "evidenceRefs": { "type": "array", "items": { "$ref": "#/definitions/evidenceRef" } },
-        "hardConstraints": { "$ref": "#/definitions/hardConstraints" },
+        "modificationId": {
+          "type": "string",
+          "pattern": "^mod_[A-Za-z0-9-]+$"
+        },
+        "experimentId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "targetPath": {
+          "type": "string",
+          "minLength": 1
+        },
+        "proposedChange": {
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "proposed",
+            "applied",
+            "rejected"
+          ]
+        },
+        "schemaVersion": {
+          "const": "evolution.modification.v1alpha1"
+        },
+        "contentHash": {
+          "$ref": "#/definitions/contentHash"
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sourceUri": {
+          "type": "string"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "evidenceRefs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/evidenceRef"
+          }
+        },
+        "hardConstraints": {
+          "$ref": "#/definitions/hardConstraints"
+        },
         "protectedPathCheck": {
           "type": "object",
-          "required": ["allowed", "matchedGlobs"],
+          "required": [
+            "allowed",
+            "matchedGlobs"
+          ],
           "additionalProperties": false,
           "properties": {
-            "allowed": { "type": "boolean" },
-            "matchedGlobs": { "type": "array", "items": { "type": "string" } },
-            "reason": { "type": "string" }
+            "allowed": {
+              "type": "boolean"
+            },
+            "matchedGlobs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "reason": {
+              "type": "string"
+            }
           }
+        }
+      }
+    },
+    "outcome": {
+      "type": "object",
+      "required": [
+        "outcomeId",
+        "experimentId",
+        "metric",
+        "value",
+        "direction",
+        "creditedSkillIds",
+        "zScore",
+        "schemaVersion",
+        "contentHash",
+        "source",
+        "createdAt",
+        "evidenceRefs",
+        "hardConstraints"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "outcomeId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "experimentId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "metric": {
+          "type": "string",
+          "minLength": 1
+        },
+        "value": {
+          "type": "number"
+        },
+        "direction": {
+          "enum": [
+            "minimize",
+            "maximize"
+          ]
+        },
+        "creditedSkillIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "zScore": {
+          "type": "number"
+        },
+        "schemaVersion": {
+          "const": "evolution.outcome.v1alpha1"
+        },
+        "contentHash": {
+          "$ref": "#/definitions/contentHash"
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sourceUri": {
+          "type": "string"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "evidenceRefs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/evidenceRef"
+          }
+        },
+        "hardConstraints": {
+          "$ref": "#/definitions/hardConstraints"
+        }
+      }
+    },
+    "variant": {
+      "type": "object",
+      "required": [
+        "variantId",
+        "generation",
+        "kind",
+        "target",
+        "payload",
+        "changesDescription",
+        "metrics",
+        "status",
+        "islandId",
+        "featureCell",
+        "evalReport",
+        "schemaVersion",
+        "contentHash",
+        "source",
+        "createdAt",
+        "evidenceRefs",
+        "hardConstraints"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "variantId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "experimentId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "parentId": {
+          "type": "string"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "kind": {
+          "enum": [
+            "skill",
+            "prompt",
+            "code"
+          ]
+        },
+        "target": {
+          "type": "string",
+          "minLength": 1
+        },
+        "payload": {
+          "type": "string"
+        },
+        "changesDescription": {
+          "type": "string"
+        },
+        "metrics": {
+          "$ref": "#/definitions/variantMetrics"
+        },
+        "status": {
+          "enum": [
+            "evaluated",
+            "accepted",
+            "rejected",
+            "applied"
+          ]
+        },
+        "islandId": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "featureCell": {
+          "type": "string"
+        },
+        "evalReport": {
+          "$ref": "#/definitions/evalReport"
+        },
+        "publicMetrics": {
+          "type": "object"
+        },
+        "privateMetrics": {
+          "type": "object"
+        },
+        "artifact": {
+          "type": "object",
+          "required": [
+            "failedTaskIds"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "failedTaskIds": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "errorSummary": {
+              "type": "string"
+            }
+          }
+        },
+        "snapshotBefore": {
+          "type": "string"
+        },
+        "descriptionBefore": {
+          "type": "string"
+        },
+        "appliedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "migrant": {
+          "type": "boolean"
+        },
+        "inspirationIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "schemaVersion": {
+          "const": "evolution.variant.v1alpha1"
+        },
+        "contentHash": {
+          "$ref": "#/definitions/contentHash"
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sourceUri": {
+          "type": "string"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "evidenceRefs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/evidenceRef"
+          }
+        },
+        "hardConstraints": {
+          "$ref": "#/definitions/hardConstraints"
+        }
+      }
+    },
+    "rsiRun": {
+      "type": "object",
+      "required": [
+        "runId",
+        "tickIndex",
+        "proposals",
+        "accepted",
+        "applied",
+        "rejected",
+        "errors",
+        "startedAt",
+        "finishedAt",
+        "schemaVersion"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "runId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "experimentId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tickIndex": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "parentVariantId": {
+          "type": "string"
+        },
+        "proposals": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "accepted": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "applied": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "rejected": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "errors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "fixMode": {
+          "type": "boolean"
+        },
+        "migrated": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "durationMs": {
+          "type": "number",
+          "minimum": 0
+        },
+        "startedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "finishedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "schemaVersion": {
+          "const": "evolution.rsi-run.v1alpha1"
         }
       }
     },
     "auditEvent": {
       "type": "object",
-      "required": ["eventId", "experimentId", "eventType", "aggregateId", "schemaVersion", "contentHash", "occurredAt", "source", "evidenceRefs", "hardConstraints", "payload"],
+      "required": [
+        "eventId",
+        "experimentId",
+        "eventType",
+        "aggregateId",
+        "schemaVersion",
+        "contentHash",
+        "occurredAt",
+        "source",
+        "evidenceRefs",
+        "hardConstraints",
+        "payload"
+      ],
       "additionalProperties": false,
       "properties": {
-        "eventId": { "type": "string", "pattern": "^ev_[A-Za-z0-9-]+$" },
-        "experimentId": { "type": "string", "minLength": 1 },
-        "eventType": { "enum": ["evolution.fact.recorded", "evolution.skill.promoted", "evolution.modification.proposed", "evolution.modification.applied", "evolution.modification.rejected", "evolution.reflect.completed"] },
-        "aggregateId": { "type": "string", "minLength": 1 },
-        "schemaVersion": { "const": "evolution.audit.v1alpha1" },
-        "contentHash": { "$ref": "#/definitions/contentHash" },
-        "occurredAt": { "type": "string", "format": "date-time" },
-        "source": { "type": "string", "minLength": 1 },
-        "sourceUri": { "type": "string" },
-        "evidenceRefs": { "type": "array", "items": { "$ref": "#/definitions/evidenceRef" } },
-        "hardConstraints": { "$ref": "#/definitions/hardConstraints" },
-        "payload": { "type": "object" }
+        "eventId": {
+          "type": "string",
+          "pattern": "^ev_[A-Za-z0-9-]+$"
+        },
+        "experimentId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "eventType": {
+          "enum": [
+            "evolution.fact.recorded",
+            "evolution.fact.rejected",
+            "evolution.skill.promoted",
+            "evolution.skill.evaluated",
+            "evolution.skill.utility-updated",
+            "evolution.modification.proposed",
+            "evolution.modification.applied",
+            "evolution.modification.rejected",
+            "evolution.outcome.recorded",
+            "evolution.reflect.completed",
+            "evolution.variant.recorded",
+            "evolution.variant.evaluated",
+            "evolution.variant.applied",
+            "evolution.variant.rejected",
+            "evolution.rsi.tick.completed"
+          ]
+        },
+        "aggregateId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "schemaVersion": {
+          "const": "evolution.audit.v1alpha1"
+        },
+        "contentHash": {
+          "$ref": "#/definitions/contentHash"
+        },
+        "occurredAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sourceUri": {
+          "type": "string"
+        },
+        "evidenceRefs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/evidenceRef"
+          }
+        },
+        "hardConstraints": {
+          "$ref": "#/definitions/hardConstraints"
+        },
+        "payload": {
+          "type": "object"
+        }
       }
     }
   }

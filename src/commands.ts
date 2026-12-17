@@ -1,32 +1,17 @@
 /**
- * Slash commands — human-facing entry points.
- *
- *   /evolution show <id>     — render a fact / skill / modification / audit entry
- *   /evolution list <kind>    — list facts | skills | modifications | audit
- *   /evolution review [N]    — re-read the most recent N audit events and suggest
- *                                clusters worth promoting
- *   /evolution forget <id>    — tombstone a fact (writes a supersedes record)
- *
- * Each command runs as a synchronous fetch + render. We deliberately
- * avoid spawning subagents here — `/evolution` is for the human, not the
- * model, so latency matters more than depth.
- *
- * The actual `ctx.commands.register` call lives in `src/index.ts#apply` so
- * that the plugin can defer to the host's exact command contract. This
- * module is just the dispatch + render logic, easy to unit test.
+ * Slash commands — human-facing entry points (v2.4.2: typed deps + Markdown views + --json).
  */
 import { stableStringify } from "./security.js";
 import type { EvolutionStore } from "./store.js";
 import type { Promoter } from "./promoter.js";
 import type { RSILoop, RsiSessionContext } from "./rsi/loop.js";
+import { describeBandit } from "./rsi/bandit.js";
 
 export interface CommandDeps {
   store: EvolutionStore;
   promoter: Promoter;
   defaultExperimentId?: string;
-  /** v2.2 RSI 循环。undefined = RSI 未启用（rsi 子命令报错）。 */
   rsiLoop?: RSILoop;
-  /** 当前命令会话上下文（供 RSI 子代理提案/判分与按工作区隔离）。 */
   rsiSession?: RsiSessionContext;
 }
 
@@ -35,92 +20,96 @@ export interface CommandResult {
   text: string;
 }
 
-type Handler = (args: string[]) => Promise<CommandResult> | CommandResult;
+type Handler = (deps: CommandDeps, args: string[], asJson: boolean) => Promise<CommandResult> | CommandResult;
+const ok = (text: string): CommandResult => ({ kind: "success", text });
+const err = (text: string): CommandResult => ({ kind: "error", text });
+const trunc = (text: string, max = 72): string => {
+  const clean = text.replace(/\s+/g, " ").trim();
+  return clean.length <= max ? clean : clean.slice(0, max - 1) + "…";
+};
 
-function ok(text: string): CommandResult {
-  return { kind: "success", text };
-}
-
-function err(text: string): CommandResult {
-  return { kind: "error", text };
-}
+export const commandHelpText = [
+  "/evolution show <id> — render a fact / skill / modification",
+  "/evolution list <kind> [experiment_id] [--json] — facts | skills | modifications | audit",
+  "/evolution review [N] [experiment_id] — suggest promotion clusters",
+  "/evolution forget <fact_id> — tombstone a fact",
+  "/evolution rsi <status|tick [N]|approve <id>|rollback <id>|pareto|lineage <id>> [--json] — RSI 进化循环",
+  "/evolution archive <variants|runs> [N] [--json] — 变异档案 / tick 运行记录",
+  "/evolution help — this message",
+].join("\n");
 
 const handlers: Record<string, Handler> = {
-  async show([id]) {
-    if (!id) return err("usage: /evolution show <fact_id|skill_id|mod_id>");
-    const deps = (this as unknown as { deps: CommandDeps }).deps;
+  async show(deps, [id]) {
+    if (!id) return err("usage: /evolution show <id>");
     const fact = await deps.store.getFact(id);
     if (fact) return ok(stableStringify(fact));
     const skill = await deps.store.getSkill(id);
     if (skill) return ok(stableStringify(skill));
-    // v0.4.3：help 文本一直承诺支持 modification，但处理器从没实现
-    //（store 没有 getModification，只能列表里找）。
     const mods = await deps.store.listModifications({ limit: 0 });
     const mod = mods.find((m) => m.modificationId === id);
     if (mod) return ok(stableStringify(mod));
     return err(`not found: ${id}`);
   },
-
-  async list([kind, experimentId]) {
-    const deps = (this as unknown as { deps: CommandDeps }).deps;
+  async list(deps, [kind, experimentId], asJson) {
     const k = kind ?? "facts";
-    // limit: 0：人类显式要"列出"，全量输出；否则大库下静默只见最新 200 条。
-    const filter = {
-      limit: 0,
-      experimentId: experimentId ?? deps.defaultExperimentId,
-    };
+    const filter = { limit: 0, experimentId: experimentId ?? deps.defaultExperimentId };
     if (k === "facts") {
-      return ok(stableStringify(await deps.store.listFacts(filter)));
+      const items = await deps.store.listFacts(filter);
+      if (asJson) return ok(stableStringify(items));
+      if (!items.length) return ok("_No facts recorded._");
+      const lines = [
+        `# Facts (${items.length})`, "", "| ID | Subject | Statement | Refs |", "|---|---|---|---|",
+        ...items.slice(0, 50).map((f) => `| \`${f.factId}\` | ${trunc(f.subject, 36)} | ${trunc(f.statement, 64)} | ${f.evidenceRefs.length} |`),
+      ];
+      if (items.length > 50) lines.push("", `_…and ${items.length - 50} more (pass \`--json\` for full output)_`);
+      return ok(lines.join("\n"));
     }
     if (k === "skills") {
-      return ok(stableStringify(await deps.store.listSkills(filter)));
+      const items = await deps.store.listSkills(filter);
+      if (asJson) return ok(stableStringify(items));
+      if (!items.length) return ok("_No skills promoted._");
+      return ok([
+        `# Skills (${items.length})`, "", "| ID | Name | Status | Utility | Misses | Description |", "|---|---|---|---|---|---|",
+        ...items.map((s) => `| \`${s.skillId}\` | ${s.name} | ${s.evalStatus ?? "verified"} | ${s.utility ? s.utility.ewma.toFixed(2) : "—"} | ${s.followMisses ?? 0} | ${trunc(s.description, 48)} |`),
+      ].join("\n"));
     }
     if (k === "modifications") {
-      return ok(stableStringify(await deps.store.listModifications(filter)));
+      const items = await deps.store.listModifications(filter);
+      if (asJson) return ok(stableStringify(items));
+      if (!items.length) return ok("_No modifications logged._");
+      return ok([
+        `# Modifications (${items.length})`, "", "| ID | Target | Status | Protected Check |", "|---|---|---|---|",
+        ...items.slice(0, 50).map((m) => `| \`${m.modificationId}\` | ${m.targetPath} | ${m.status} | ${m.protectedPathCheck.allowed ? "allowed" : `denied (${m.protectedPathCheck.reason ?? "protected"})`} |`),
+      ].join("\n"));
     }
     if (k === "audit") {
-      return ok(stableStringify(await deps.store.listAudit(filter)));
+      const items = await deps.store.listAudit(filter);
+      if (asJson) return ok(stableStringify(items));
+      if (!items.length) return ok("_No audit events._");
+      const lines = [
+        `# Audit Events (${items.length})`, "", "| Time | Event | Aggregate | Source |", "|---|---|---|---|",
+        ...items.slice(0, 50).map((a) => `| ${a.occurredAt} | ${a.eventType} | \`${a.aggregateId}\` | ${trunc(a.source, 32)} |`),
+      ];
+      if (items.length > 50) lines.push("", `_…and ${items.length - 50} more (pass \`--json\` for full output)_`);
+      return ok(lines.join("\n"));
     }
-    return err(
-      `usage: /evolution list <facts|skills|modifications|audit> [experiment_id]`,
-    );
+    return err("usage: /evolution list <facts|skills|modifications|audit> [experiment_id] [--json]");
   },
-
-  async review([nStr, experimentId]) {
-    const deps = (this as unknown as { deps: CommandDeps }).deps;
+  async review(deps, [nStr, experimentId]) {
     const n = Math.max(1, Math.min(parseInt(nStr ?? "20", 10) || 20, 200));
-    const audit = await deps.store.listAudit({
-      limit: n,
-      experimentId: experimentId ?? deps.defaultExperimentId,
-    });
-    const facts = await deps.store.listFacts({
-      limit: 0,
-      experimentId: experimentId ?? deps.defaultExperimentId,
-    });
+    const audit = await deps.store.listAudit({ limit: n, experimentId: experimentId ?? deps.defaultExperimentId });
+    const facts = await deps.store.listFacts({ limit: 0, experimentId: experimentId ?? deps.defaultExperimentId });
     const clusters = deps.promoter.findClusters(facts);
-    const lines: string[] = [];
-    lines.push(`# /evolution review — last ${audit.length} audit events`);
-    lines.push("");
-    lines.push(
-      `**${clusters.length} cluster(s) currently meet the promotion threshold.**`,
-    );
-    lines.push("");
+    const lines = [`# /evolution review — last ${audit.length} audit events`, "", `**${clusters.length} cluster(s) currently meet the promotion threshold.**`, ""];
     for (let i = 0; i < clusters.length; i++) {
       const c = clusters[i]!;
-      const subject = c[0]?.subject ?? "(unknown)";
-      lines.push(`## Cluster ${i + 1}: "${subject}" (${c.length} facts)`);
-      for (const f of c) {
-        lines.push(
-          `  - ${f.factId} | ${f.contentHash.slice(7, 15)} | ${f.statement}`,
-        );
-      }
+      lines.push(`## Cluster ${i + 1}: "${c[0]?.subject ?? "(unknown)"}" (${c.length} facts)`);
+      for (const f of c) lines.push(`  - ${f.factId} | ${f.contentHash.slice(7, 15)} | ${f.statement}`);
       lines.push("");
     }
     return ok(lines.join("\n"));
   },
-
-  async forget([id]) {
-    const deps = (this as unknown as { deps: CommandDeps }).deps;
+  async forget(deps, [id]) {
     if (!id) return err("usage: /evolution forget <fact_id>");
     const original = await deps.store.getFact(id);
     if (!original) return err(`not found: ${id}`);
@@ -135,104 +124,94 @@ const handlers: Record<string, Handler> = {
     });
     return ok(`tombstoned ${id}`);
   },
-
-  async help() {
-    return ok(
-      [
-        "/evolution show <id>          — render a fact / skill / modification",
-        "/evolution list <kind>       — facts | skills | modifications | audit",
-        "/evolution review [N]        — suggest promotion clusters",
-        "/evolution forget <fact_id>   — tombstone a fact",
-        "/evolution rsi <status|tick [n]|approve <id>|rollback <id>|pareto|lineage <id>> — RSI 进化循环",
-        "/evolution archive <variants|runs> [N] — 变异档案 / tick 运行记录",
-        "/evolution help               — this message",
-      ].join("\n"),
-    );
-  },
-
-  // ─── v2.2 RSI ────────────────────────────────────────────────────────
-  async rsi([action, arg]) {
-    const deps = (this as unknown as { deps: CommandDeps }).deps;
-    if (!deps.rsiLoop) {
-      return err("rsi loop is not enabled (set rsiEnabled: true)");
-    }
+  help() { return ok(commandHelpText); },
+  async rsi(deps, [action, arg], asJson) {
+    if (!deps.rsiLoop) return err("rsi loop is not enabled (set rsiEnabled: true)");
     const a = action ?? "status";
     if (a === "status") {
-      const state = await deps.store.getRsiState();
-      const runs = await deps.store.listRsiRuns({ limit: 5 });
-      return ok(stableStringify({ state, recentRuns: runs }));
+      const experimentId = deps.rsiSession?.experimentId ?? deps.defaultExperimentId;
+      const state = await deps.store.getRsiState(experimentId);
+      const runs = await deps.store.listRsiRuns({
+        limit: 5,
+        ...(experimentId ? { experimentId } : {}),
+      });
+      if (asJson) return ok(stableStringify({ state, recentRuns: runs }));
+      return ok([
+        "# RSI Loop Status",
+        `- **Generation**: ${state.generation} | **Total ticks**: ${state.totalTicks}`,
+        `- **Best variant**: \`${state.bestVariantId ?? "none"}\` (quality=${state.bestQuality?.toFixed(3) ?? "n/a"})`,
+        `- **MAP-Elites cells**: ${Object.keys(state.elites ?? {}).length}`,
+        `- **Strategy bandit**: ${describeBandit(state.bandit ?? {})}`,
+        "",
+        `## Recent Runs (${runs.length})`,
+        ...runs.map((r) => `- tick #${r.tickIndex} (\`${r.runId}\`): proposals=${r.proposals} accepted=${r.accepted} rejected=${r.rejected} applied=${r.applied.length}${r.fixMode ? " [FIX]" : ""}`),
+      ].join("\n"));
     }
     if (a === "tick") {
       const n = Math.max(1, Math.min(parseInt(arg ?? "1", 10) || 1, 20));
       const results = [];
-      for (let i = 0; i < n; i++) {
-        results.push(await deps.rsiLoop.tick(undefined, deps.rsiSession));
-      }
+      for (let i = 0; i < n; i++) results.push(await deps.rsiLoop.tick(undefined, deps.rsiSession));
       return ok(stableStringify(n === 1 ? results[0] : { ticks: results }));
     }
     if (a === "approve") {
       if (!arg) return err("usage: /evolution rsi approve <variant_id>");
-      try {
-        const updated = await deps.rsiLoop.approve(arg, deps.rsiSession?.agent);
-        return ok(stableStringify(updated));
-      } catch (e) {
-        return err((e as Error).message);
-      }
+      try { return ok(stableStringify(await deps.rsiLoop.approve(arg, deps.rsiSession?.agent))); } catch (e) { return err((e as Error).message); }
     }
     if (a === "rollback") {
       if (!arg) return err("usage: /evolution rsi rollback <variant_id>");
-      try {
-        const updated = await deps.rsiLoop.rollback(arg, deps.rsiSession?.agent);
-        return ok(stableStringify(updated));
-      } catch (e) {
-        return err((e as Error).message);
-      }
+      try { return ok(stableStringify(await deps.rsiLoop.rollback(arg, deps.rsiSession?.agent))); } catch (e) { return err((e as Error).message); }
     }
     if (a === "pareto") {
-      return ok(stableStringify(await deps.rsiLoop.pareto()));
+      const front = await deps.rsiLoop.pareto();
+      if (asJson) return ok(stableStringify(front));
+      if (!front.length) return ok("_Pareto front is empty._");
+      return ok([
+        `# Pareto Front (${front.length})`, "", "| Variant | Kind | Target | Quality | Novelty | Cost | Status |", "|---|---|---|---|---|---|---|",
+        ...front.map((v) => `| \`${v.variantId}\` | ${v.kind} | ${v.target} | ${v.metrics.quality.toFixed(3)} | ${v.metrics.novelty.toFixed(3)} | ${v.metrics.cost.toFixed(3)} | ${v.status} |`),
+      ].join("\n"));
     }
     if (a === "lineage") {
       if (!arg) return err("usage: /evolution rsi lineage <variant_id>");
-      return ok(stableStringify(await deps.rsiLoop.lineage(arg)));
+      const chain = await deps.rsiLoop.lineage(arg);
+      if (asJson) return ok(stableStringify(chain));
+      if (!chain.length) return ok(`_No lineage found for ${arg}._`);
+      return ok([
+        `# Lineage for \`${arg}\` (${chain.length})`,
+        ...chain.map((v, idx) => `${idx + 1}. \`${v.variantId}\` (gen ${v.generation}, ${v.status}, q=${v.metrics.quality.toFixed(3)}) — ${trunc(v.changesDescription || v.target, 60)}`),
+      ].join("\n"));
     }
-    return err("usage: /evolution rsi <status|tick [n]|approve <id>|rollback <id>|pareto|lineage <id>>");
+    return err("usage: /evolution rsi <status|tick [N]|approve <id>|rollback <id>|pareto|lineage <id>> [--json]");
   },
-
-  async archive([kind, nStr]) {
-    const deps = (this as unknown as { deps: CommandDeps }).deps;
+  async archive(deps, [kind, nStr], asJson) {
     const k = kind ?? "variants";
     const n = Math.max(1, Math.min(parseInt(nStr ?? "20", 10) || 20, 500));
     if (k === "variants") {
-      return ok(stableStringify(await deps.store.listVariants({ limit: n })));
+      const items = await deps.store.listVariants({ limit: n });
+      if (asJson) return ok(stableStringify(items));
+      if (!items.length) return ok("_Archive has no variants._");
+      return ok([
+        `# Archive Variants (${items.length})`, "", "| Variant | Gen | Kind | Target | Quality | Status | Cell |", "|---|---|---|---|---|---|---|",
+        ...items.map((v) => `| \`${v.variantId}\` | ${v.generation} | ${v.kind} | ${v.target} | ${v.metrics.quality.toFixed(3)} | ${v.status} | ${v.featureCell} |`),
+      ].join("\n"));
     }
     if (k === "runs") {
-      return ok(stableStringify(await deps.store.listRsiRuns({ limit: n })));
+      const items = await deps.store.listRsiRuns({ limit: n });
+      if (asJson) return ok(stableStringify(items));
+      if (!items.length) return ok("_No RSI runs recorded._");
+      return ok([
+        `# RSI Runs (${items.length})`, "", "| Run | Tick | Proposals | Accepted | Rejected | Applied | Duration |", "|---|---|---|---|---|---|---|",
+        ...items.map((r) => `| \`${r.runId}\` | ${r.tickIndex} | ${r.proposals} | ${r.accepted} | ${r.rejected} | ${r.applied.length} | ${r.durationMs ?? 0}ms |`),
+      ].join("\n"));
     }
-    return err("usage: /evolution archive <variants|runs> [N]");
+    return err("usage: /evolution archive <variants|runs> [N] [--json]");
   },
 };
 
-/**
- * Dispatch a single `/evolution …` payload string against the handler table.
- * Exposed for direct testing and for the host plugin's `apply()` wrapper.
- */
-export async function dispatchCommand(
-  deps: CommandDeps,
-  payload: string,
-): Promise<CommandResult> {
-  const tokens = payload.trim().split(/\s+/);
+export async function dispatchCommand(deps: CommandDeps, payload: string): Promise<CommandResult> {
+  const rawTokens = payload.trim().split(/\s+/).filter(Boolean);
+  const asJson = rawTokens.includes("--json");
+  const tokens = rawTokens.filter((t) => t !== "--json");
   const [sub, ...rest] = tokens;
   const fn: Handler = handlers[sub ?? "help"] ?? handlers.help!;
-  // Bind `this.deps` so handlers can read it via `this`.
-  return (await fn.call({ deps }, rest)) ?? { kind: "success", text: "" };
+  return (await fn(deps, rest, asJson)) ?? { kind: "success", text: "" };
 }
-
-export const commandHelpText = [
-  "/evolution show <id>          — render a fact / skill / modification",
-  "/evolution list <kind>       — facts | skills | modifications | audit",
-  "/evolution review [N]        — suggest promotion clusters",
-  "/evolution forget <fact_id>   — tombstone a fact",
-  "/evolution rsi <status|tick [n]|approve <id>|rollback <id>|pareto|lineage <id>> — RSI 进化循环",
-  "/evolution archive <variants|runs> [N] — 变异档案 / tick 运行记录",
-  "/evolution help               — this message",
-].join("\n");

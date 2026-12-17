@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { EvolutionStore } from "../src/store.js";
+import { DailyBudgetGuard } from "../src/cost.js";
 import { RSILoop, type RsiConfig, type RsiLoopDeps } from "../src/rsi/loop.js";
 import type { CascadeEvaluator } from "../src/rsi/evaluator.js";
 import type { RsiProposal } from "../src/rsi/proposer.js";
@@ -63,6 +64,7 @@ async function makeLoop(
     evaluator?: CascadeEvaluator;
     onPropose?: RsiLoopDeps["onPropose"];
     onApplySkill?: RsiLoopDeps["onApplySkill"];
+    budgetGuard?: RsiLoopDeps["budgetGuard"];
   } = {},
 ): Promise<{ loop: RSILoop; store: EvolutionStore; root: string }> {
   const root = await mkdtemp(path.join(tmpdir(), "evo-rsi-"));
@@ -85,6 +87,7 @@ async function makeLoop(
     },
     ...(options.onPropose ? { onPropose: options.onPropose } : {}),
     ...(options.onApplySkill ? { onApplySkill: options.onApplySkill } : {}),
+    ...(options.budgetGuard ? { budgetGuard: options.budgetGuard } : {}),
   });
   return { loop, store, root };
 }
@@ -339,5 +342,23 @@ describe("RSILoop", () => {
     const final = await loop2.tick();
     expect(final.stagnated).toBe(true);
     await rm(root, { recursive: true, force: true });
+  });
+
+  it("F-18 每日预算熔断：tick 前 check，完成后记账，超限后硬拒绝", async () => {
+    const guard = new DailyBudgetGuard({ dailyBudgetUsd: 0, dailyMaxCalls: 1 });
+    const { loop, store, root } = await makeLoop({
+      budgetGuard: guard,
+      onPropose: async () => [proposal(SKILL_V2)],
+    });
+    try {
+      const first = await loop.tick();
+      expect(first.run.tickIndex).toBe(1);
+      await expect(loop.tick()).rejects.toThrow(/budget guard/);
+      // 被熔断的 tick 不产生 run 记录
+      expect(await store.listRsiRuns({ limit: 10 })).toHaveLength(1);
+      expect(guard.check().allowed).toBe(false);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

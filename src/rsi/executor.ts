@@ -23,6 +23,7 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import * as path from "node:path";
 
 import type { SandboxCommandResult, SandboxRunner } from "./sandbox.js";
+import { parseTestScoreV242 } from "./score-parser.js";
 
 /** 一条验证命令：可执行文件 + 参数（参数来自配置，不来自模型）。 */
 export interface ExecCommandSpec {
@@ -120,41 +121,8 @@ export function parseTestScore(
   exitCode: number | null,
   timedOut = false,
 ): { score: number; ok: boolean; summary: string } {
-  const text = `${stdout}\n${stderr}`;
-  const passed = firstNumber(text, [
-    /(\d+)\s+passed/i,
-    /Tests:\s+.*?(\d+)\s+passed/i,
-    /(\d+)\s+ok\b/i,
-  ]);
-  const failed = firstNumber(text, [
-    /(\d+)\s+failed/i,
-    /(\d+)\s+errors?/i,
-    /(\d+)\s+failing/i,
-  ]);
-  if (passed !== null && (failed !== null || passed > 0)) {
-    const total = passed + (failed ?? 0);
-    const score = total > 0 ? passed / total : 0;
-    const ok = score >= 1 && !timedOut && (exitCode === 0 || exitCode === null);
-    return {
-      score,
-      ok,
-      summary: `${passed} passed / ${failed ?? 0} failed${timedOut ? " (timed out)" : ""}`,
-    };
-  }
-  if (timedOut) return { score: 0, ok: false, summary: "timed out" };
-  const ok = exitCode === 0;
-  return { score: ok ? 1 : 0, ok, summary: ok ? "exit 0" : `exit ${exitCode ?? "null"}` };
-}
-
-function firstNumber(text: string, patterns: readonly RegExp[]): number | null {
-  for (const re of patterns) {
-    const m = re.exec(text);
-    if (m?.[1]) {
-      const n = Number.parseInt(m[1], 10);
-      if (Number.isFinite(n)) return n;
-    }
-  }
-  return null;
+  // v2.4.2 F-11：优先锁定 Vitest/Jest 的 `Tests` 汇总行，避免误抓 `Test Files`。
+  return parseTestScoreV242(stdout, stderr, exitCode, timedOut);
 }
 
 function tail(text: string, cap = DETAIL_CAP): string {

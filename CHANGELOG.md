@@ -2,6 +2,41 @@
 
 本项目的所有重要变更记录在此文件中。
 
+## 2.4.2 (2026-12-18) · 深度审查修复落地：RSI/SQLite 接线、跨进程隔离、成本熔断与 MCP 修复
+
+依据 `dsh-self-evolution-2.4.2-release.zip` 的 `fix_review.md`（F-01～F-18）
+完成全部修复在原主仓的落地与接线：
+
+### RSI 与持久化（F-01/F-02/F-08/F-13）
+- `SqliteStore` 补齐 RSI 方法（variants / rsi_runs / rsi_state / 账本 / 隔离区）；
+  `assertRsiStoreSupported()` 在 `rsiEnabled` 启动期快速失败并给出可操作提示。
+- RSI 状态改为 `ScopedRsiStateStore` 按 `experimentId` 分文件隔离，
+  `put/getRsiState` 接收作用域参数；写入走 `withFileLock` 跨进程锁。
+- FIX 模式不再写入幽灵 bandit 臂（`updateBanditSafe` 仅更新合法策略）。
+
+### 入口接线（F-10/F-11/F-18）
+- `loadRsiTasks` 统一走 `loadScopedEvalTasks`（Windows 冒号 scope 路径消毒 +
+  新/旧/全局三级回退）。
+- `DailyBudgetGuard` 接入反射与 `RSILoop.tick`：调用前 `check()` 硬熔断，
+  完成后记账；新增配置 `dailyBudgetUsd`（默认 0.5）与 `dailyMaxCalls`（默认 100）。
+- `parseTestScore` 委托 `parseTestScoreV242`，优先读取 Vitest `Tests` 汇总行。
+
+### 安全与数据正确性（F-03/F-04/F-06/F-07/F-12/F-14/F-15/F-16/F-17）
+- Schema 全量对齐 7 类持久化记录与 15 类审计事件；证据审计支持行区间哈希与
+  全量扫描；G1 repair 原子提交；泄漏守卫双侧归一化；budget 错误分类修正；
+  去重器剥离条件从句；反射告警 5 分钟节流；M4 运行时跨工作区泄漏实测。
+
+### MCP 与遥测（F-05/F-09）
+- MCP 每次调用读取新鲜磁盘视图，对齐 `defaultExpId` 作用域隔离与 M4 实测，
+  默认存储根改用 `os.homedir()`，版本号升至 2.4.2。
+- `OtlpFeedbackForwarder` 修复异步加载竞态；本地落盘不再等待远端转发，
+  shutdown 转发最多等待 2s，避免网络挂起拖死卸载。
+
+### 测试
+- 新增 `tests/revisions-v242.test.ts` 覆盖 F-01～F-18；
+- 修复 Windows 路径断言（`tests/mcp-server.test.ts`）与遥测转发阻塞用例；
+- `tests/rsi-loop.test.ts` 新增每日预算熔断接线用例。
+
 ## 2.4.0 (2026-12-13) · 外部 Review 修复：真实执行 · 泄漏守卫 · 跨宿主移植
 
 依据外部 review 对 v2.3.0 的实证缺陷逐条修复，测试规模从 38 文件 / 327 用例

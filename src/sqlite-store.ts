@@ -53,7 +53,7 @@ function databaseSyncCtor(): typeof DatabaseSync {
   return cachedCtor;
 }
 
-import { assertSafeId } from "./store.js";
+import { assertSafeId, variantPayloadForHash } from "./store.js";
 
 /** v0.4.3 · 与 store.ts skillPayloadForHash 同构（按当前完整状态重建）。 */
 function skillPayloadForHash(k: EvolutionSkill): unknown {
@@ -89,7 +89,10 @@ import type {
   EvolutionFact,
   EvolutionModification,
   EvolutionSkill,
+  EvolutionVariant,
   OutcomeRecord,
+  RsiLoopState,
+  RsiRunRecord,
   SkillEvalStatus,
   SkillUtility,
 } from "./types.js";
@@ -183,6 +186,42 @@ CREATE TABLE IF NOT EXISTS audit (
 );
 CREATE INDEX IF NOT EXISTS idx_audit_experiment_occurred
   ON audit (experiment_id, occurred_at DESC);
+
+CREATE TABLE IF NOT EXISTS variants (
+  variant_id    TEXT PRIMARY KEY,
+  experiment_id TEXT NOT NULL,
+  created_at    TEXT NOT NULL,
+  payload       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_variants_experiment_created
+  ON variants (experiment_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS rsi_runs (
+  run_id        TEXT PRIMARY KEY,
+  experiment_id TEXT NOT NULL,
+  started_at    TEXT NOT NULL,
+  payload       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rsi_runs_experiment_started
+  ON rsi_runs (experiment_id, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS rsi_state (
+  experiment_id TEXT PRIMARY KEY,
+  updated_at    TEXT NOT NULL,
+  payload       TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS rsi_ledger (
+  id         TEXT PRIMARY KEY,
+  updated_at TEXT NOT NULL,
+  payload    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS rsi_quarantine (
+  id       TEXT PRIMARY KEY,
+  saved_at TEXT NOT NULL,
+  payload  TEXT NOT NULL
+);
 `;
 
 export class SqliteStore {
@@ -846,6 +885,336 @@ export class SqliteStore {
     return Number(res.changes ?? 0);
   }
 
+  // ─── RSI archive / state / ledger (v2.4.2 parity with EvolutionStore) ─
+
+  /**
+   * 存储根目录（与文件后端 `store.root` 对齐）。SQLite 只落一个 db 文件，
+   * 评测任务等旁路文件仍按 storageRoot 布局解析，因此返回 db 文件所在目录。
+   */
+  get root(): string {
+    if (this.config.root === ":memory:") return path.resolve(".");
+    return path.dirname(path.resolve(this.config.root));
+  }
+
+  async putVariant(input: {
+    parentId?: string;
+    generation: number;
+    kind: EvolutionVariant["kind"];
+    target: EvolutionVariant["target"];
+    payload: string;
+    changesDescription: string;
+    metrics: EvolutionVariant["metrics"];
+    status: EvolutionVariant["status"];
+    islandId: number;
+    featureCell: string;
+    evalReport: EvolutionVariant["evalReport"];
+    source: string;
+    evidenceRefs: EvidenceRef[];
+    experimentId?: string;
+    variantId?: string;
+    createdAt?: string;
+    publicMetrics?: Record<string, number>;
+    privateMetrics?: Record<string, number>;
+    artifact?: { failedTaskIds: string[]; errorSummary?: string };
+    snapshotBefore?: string;
+    descriptionBefore?: string;
+    appliedAt?: string;
+    migrant?: boolean;
+    inspirationIds?: string[];
+  }): Promise<EvolutionVariant> {
+    const variantId = input.variantId ?? `var_${randomUUID().slice(0, 12)}`;
+    assertSafeId(variantId);
+    const createdAt = input.createdAt ?? new Date().toISOString();
+    const rec: EvolutionVariant = {
+      variantId,
+      ...(input.experimentId ? { experimentId: input.experimentId } : {}),
+      ...(input.parentId ? { parentId: input.parentId } : {}),
+      generation: input.generation,
+      kind: input.kind,
+      target: input.target,
+      payload: input.payload,
+      changesDescription: input.changesDescription,
+      metrics: input.metrics,
+      status: input.status,
+      islandId: input.islandId,
+      featureCell: input.featureCell,
+      evalReport: input.evalReport,
+      ...(input.publicMetrics ? { publicMetrics: input.publicMetrics } : {}),
+      ...(input.privateMetrics ? { privateMetrics: input.privateMetrics } : {}),
+      ...(input.artifact ? { artifact: input.artifact } : {}),
+      ...(input.snapshotBefore !== undefined ? { snapshotBefore: input.snapshotBefore } : {}),
+      ...(input.descriptionBefore !== undefined ? { descriptionBefore: input.descriptionBefore } : {}),
+      ...(input.appliedAt ? { appliedAt: input.appliedAt } : {}),
+      ...(input.migrant ? { migrant: true } : {}),
+      ...(input.inspirationIds?.length ? { inspirationIds: [...input.inspirationIds] } : {}),
+      schemaVersion: SCHEMA_VERSIONS.variant,
+      contentHash: "",
+      source: input.source,
+      createdAt,
+      evidenceRefs: input.evidenceRefs,
+      hardConstraints: [...DEFAULT_HARD_CONSTRAINTS],
+    };
+    rec.contentHash = contentHash(variantPayloadForHash(rec));
+    this.withTransaction(() => {
+      this.insertVariant(rec);
+      this.appendAudit({
+        eventType:
+          input.status === "rejected"
+            ? "evolution.variant.rejected"
+            : "evolution.variant.recorded",
+        aggregateId: variantId,
+        experimentId: input.experimentId,
+        source: input.source,
+        evidenceRefs: input.evidenceRefs,
+        hardConstraints: [...DEFAULT_HARD_CONSTRAINTS],
+        payload: {
+          kind: input.kind,
+          target: input.target,
+          status: input.status,
+          quality: input.metrics.quality,
+          novelty: input.metrics.novelty,
+        },
+      });
+    });
+    return rec;
+  }
+
+  async getVariant(variantId: string): Promise<EvolutionVariant | null> {
+    assertSafeId(variantId);
+    return this.readVariant(variantId);
+  }
+
+  async listVariants(options: {
+    limit: number;
+    experimentId?: string;
+  }): Promise<EvolutionVariant[]> {
+    const rows = this.selectPayloads(
+      "variants",
+      "created_at",
+      options.experimentId,
+      options.limit,
+    );
+    return rows.map((row) => JSON.parse(row.payload) as EvolutionVariant);
+  }
+
+  /** 删除一个变体（档案容量修剪用；与文件后端同为 Promise<void>）。 */
+  async deleteVariant(variantId: string): Promise<void> {
+    assertSafeId(variantId);
+    this.withTransaction(() => {
+      this.db.prepare("DELETE FROM variants WHERE variant_id = ?").run(variantId);
+    });
+  }
+
+  async updateVariantStatus(
+    variantId: string,
+    status: EvolutionVariant["status"],
+    patch: Partial<
+      Pick<
+        EvolutionVariant,
+        | "snapshotBefore"
+        | "descriptionBefore"
+        | "appliedAt"
+        | "publicMetrics"
+        | "privateMetrics"
+        | "artifact"
+        | "inspirationIds"
+      >
+    > = {},
+  ): Promise<EvolutionVariant> {
+    assertSafeId(variantId);
+    return this.withTransaction(() => {
+      const existing = this.readVariant(variantId);
+      if (!existing) throw new Error(`variant ${variantId} not found`);
+      const updated: EvolutionVariant = { ...existing, ...patch, status };
+      updated.contentHash = contentHash(variantPayloadForHash(updated));
+      this.insertVariant(updated);
+      this.appendAudit({
+        eventType:
+          status === "applied"
+            ? "evolution.variant.applied"
+            : "evolution.variant.evaluated",
+        aggregateId: variantId,
+        experimentId: existing.experimentId,
+        source: "rsi-loop",
+        evidenceRefs: existing.evidenceRefs,
+        hardConstraints: existing.hardConstraints,
+        payload: { from: existing.status, to: status },
+      });
+      return updated;
+    });
+  }
+
+  /** skill-only 应用模式：把验证通过的候选内容写回既有 skill。 */
+  async updateSkillContent(
+    name: string,
+    next: {
+      content: string;
+      description?: string;
+      source?: string;
+      evalStatus?: SkillEvalStatus;
+    },
+  ): Promise<EvolutionSkill> {
+    return this.withTransaction(() => {
+      const rows = this.selectPayloads("skills", "created_at");
+      const target = rows
+        .map((row) => JSON.parse(row.payload) as EvolutionSkill)
+        .find((skill) => skill.name === name);
+      if (!target) throw new Error(`skill not found for rsi apply: ${name}`);
+      let updated: EvolutionSkill = {
+        ...target,
+        content: next.content,
+        ...(next.description !== undefined ? { description: next.description } : {}),
+        ...(next.source ? { source: next.source } : {}),
+        ...(next.evalStatus ? { evalStatus: next.evalStatus } : {}),
+      };
+      updated = {
+        ...updated,
+        contentHash: contentHash(skillPayloadForHash(updated)),
+      };
+      this.updateSkillRow(updated);
+      this.appendAudit({
+        eventType: "evolution.skill.evaluated",
+        aggregateId: updated.skillId,
+        experimentId: updated.experimentId,
+        source: "rsi-loop",
+        sourceUri: updated.sourceUri,
+        evidenceRefs: updated.evidenceRefs,
+        hardConstraints: updated.hardConstraints,
+        payload: {
+          action: "rsi-apply-content",
+          name: updated.name,
+          contentHash: updated.contentHash,
+        },
+      });
+      return updated;
+    });
+  }
+
+  /** 读取/写入 RSI 循环状态（按 experiment_id 隔离，v2.4.2 F-02）。 */
+  async getRsiState(
+    experimentId: string = DEFAULT_EXPERIMENT_ID,
+  ): Promise<RsiLoopState> {
+    const row = this.db
+      .prepare("SELECT payload FROM rsi_state WHERE experiment_id = ?")
+      .get(experimentId) as { payload: string } | undefined;
+    const rec = row ? (JSON.parse(row.payload) as RsiLoopState) : null;
+    return { generation: 0, totalTicks: 0, elites: {}, ...(rec ?? {}) };
+  }
+
+  async putRsiState(
+    state: RsiLoopState,
+    experimentId: string = DEFAULT_EXPERIMENT_ID,
+  ): Promise<void> {
+    this.db
+      .prepare(
+        "INSERT OR REPLACE INTO rsi_state (experiment_id, updated_at, payload) VALUES (?, ?, ?)",
+      )
+      .run(experimentId, new Date().toISOString(), stableStringify(state));
+  }
+
+  async putRsiLedger(entry: {
+    id: string;
+    action: "apply-skill" | "rollback-skill";
+    target: string;
+    variantId: string;
+    status: "pending" | "done" | "aborted" | "rolled-back";
+    detail?: string;
+    updatedAt: string;
+  }): Promise<void> {
+    assertSafeId(entry.id);
+    this.db
+      .prepare(
+        "INSERT OR REPLACE INTO rsi_ledger (id, updated_at, payload) VALUES (?, ?, ?)",
+      )
+      .run(entry.id, entry.updatedAt, stableStringify(entry));
+  }
+
+  async getRsiLedger(id: string): Promise<{
+    id: string;
+    action: "apply-skill" | "rollback-skill";
+    target: string;
+    variantId: string;
+    status: "pending" | "done" | "aborted" | "rolled-back";
+    detail?: string;
+    updatedAt: string;
+  } | null> {
+    assertSafeId(id);
+    const row = this.db
+      .prepare("SELECT payload FROM rsi_ledger WHERE id = ?")
+      .get(id) as { payload: string } | undefined;
+    return row
+      ? (JSON.parse(row.payload) as {
+          id: string;
+          action: "apply-skill" | "rollback-skill";
+          target: string;
+          variantId: string;
+          status: "pending" | "done" | "aborted" | "rolled-back";
+          detail?: string;
+          updatedAt: string;
+        })
+      : null;
+  }
+
+  async putRsiQuarantine(snapshot: {
+    id: string;
+    skillName: string;
+    content: string;
+    description: string;
+    savedAt: string;
+    reason: string;
+  }): Promise<void> {
+    assertSafeId(snapshot.id);
+    this.db
+      .prepare(
+        "INSERT OR REPLACE INTO rsi_quarantine (id, saved_at, payload) VALUES (?, ?, ?)",
+      )
+      .run(snapshot.id, snapshot.savedAt, stableStringify(snapshot));
+  }
+
+  async putRsiRun(run: RsiRunRecord): Promise<void> {
+    assertSafeId(run.runId);
+    this.withTransaction(() => {
+      this.db
+        .prepare(
+          "INSERT OR REPLACE INTO rsi_runs (run_id, experiment_id, started_at, payload) VALUES (?, ?, ?, ?)",
+        )
+        .run(
+          run.runId,
+          run.experimentId ?? DEFAULT_EXPERIMENT_ID,
+          run.startedAt,
+          stableStringify(run),
+        );
+      this.appendAudit({
+        eventType: "evolution.rsi.tick.completed",
+        aggregateId: run.runId,
+        experimentId: run.experimentId,
+        source: "rsi-loop",
+        evidenceRefs: [],
+        hardConstraints: [...DEFAULT_HARD_CONSTRAINTS],
+        payload: {
+          tickIndex: run.tickIndex,
+          proposals: run.proposals,
+          accepted: run.accepted,
+          rejected: run.rejected,
+          errors: run.errors.length,
+        },
+      });
+    });
+  }
+
+  async listRsiRuns(options: {
+    limit: number;
+    experimentId?: string;
+  }): Promise<RsiRunRecord[]> {
+    const rows = this.selectPayloads(
+      "rsi_runs",
+      "started_at",
+      options.experimentId,
+      options.limit,
+    );
+    return rows.map((row) => JSON.parse(row.payload) as RsiRunRecord);
+  }
+
   // ─── internals ──────────────────────────────────────────────────────
 
   private createSchema(): void {
@@ -934,6 +1303,26 @@ export class SqliteStore {
         fact.experimentId ?? DEFAULT_EXPERIMENT_ID,
         fact.createdAt,
         stableStringify(fact),
+      );
+  }
+
+  private readVariant(variantId: string): EvolutionVariant | null {
+    const row = this.db
+      .prepare("SELECT payload FROM variants WHERE variant_id = ?")
+      .get(variantId) as { payload: string } | undefined;
+    return row ? (JSON.parse(row.payload) as EvolutionVariant) : null;
+  }
+
+  private insertVariant(variant: EvolutionVariant): void {
+    this.db
+      .prepare(
+        "INSERT OR REPLACE INTO variants (variant_id, experiment_id, created_at, payload) VALUES (?, ?, ?, ?)",
+      )
+      .run(
+        variant.variantId,
+        variant.experimentId ?? DEFAULT_EXPERIMENT_ID,
+        variant.createdAt,
+        stableStringify(variant),
       );
   }
 

@@ -63,6 +63,7 @@ import {
   evaluateSkillWithJudge,
   interleaveTasks,
   loadEvalTasksIfExists,
+  loadScopedEvalTasks,
   scopedEvalTasksPath,
   type EvalTask,
 } from "./g2-provider.js";
@@ -78,6 +79,8 @@ import { RSILoop } from "./rsi/loop.js";
 import { CascadeEvaluator } from "./rsi/evaluator.js";
 import { SandboxRunner } from "./rsi/sandbox.js";
 import { WorkspaceExecutor } from "./rsi/executor.js";
+import { assertRsiStoreSupported } from "./rsi/state-scope.js";
+import { DailyBudgetGuard } from "./cost.js";
 
 export const name = "self-evolution";
 
@@ -285,6 +288,10 @@ const Config = z.object({
   rsiExecExtensions: z.array(z.string()).default([]),
   /** 单次执行超时（毫秒）。默认 120000。 */
   rsiExecTimeoutMs: z.number().min(1000).default(120000),
+  /** v2.4.2：每日 LLM 预算（USD，0 = 不限制）。默认 0.5。 */
+  dailyBudgetUsd: z.number().min(0).default(0.5),
+  /** v2.4.2：每日最大 LLM 调用次数（0 = 不限制）。默认 100。 */
+  dailyMaxCalls: z.number().min(0).default(100),
 });
 
 /**
@@ -344,6 +351,10 @@ export interface SelfEvolutionConfig {
   rsiExecArgs: string[];
   rsiExecExtensions: string[];
   rsiExecTimeoutMs: number;
+  /** v2.4.2：每日 LLM 预算（USD，0 = 不限制）。 */
+  dailyBudgetUsd: number;
+  /** v2.4.2：每日最大 LLM 调用次数（0 = 不限制）。 */
+  dailyMaxCalls: number;
 }
 /** Model guidance that keeps evolution features behind natural-language use. */
 export const EVOLUTION_USAGE_GUIDANCE = [
@@ -384,6 +395,12 @@ export function apply(
           storageDomain,
         })
   ) as unknown as EvolutionStore;
+
+  // v2.4.2 F-18：进程级每日 LLM 预算熔断（反射 + RSI tick 共用）。
+  const budgetGuard = new DailyBudgetGuard({
+    dailyBudgetUsd: config.dailyBudgetUsd,
+    dailyMaxCalls: config.dailyMaxCalls,
+  });
 
   // ─── v2.1 S1 · telemetry file backend（决策 2b 复合模式） ────────────
   // 挂载后接管 sessionTelemetry service：轨迹全量落本地 traces/，
@@ -612,25 +629,20 @@ export function apply(
   const rsiController = new AbortController();
   let rsiLoop: RSILoop | undefined;
   if (config.rsiEnabled) {
+    // v2.4.2 F-01：启动期显式失败——SQLite 后端缺 RSI 方法时不再在 tick 里
+    // 抛 TypeError，而是给出可操作的配置提示（file 后端始终通过）。
+    assertRsiStoreSupported(store as unknown as Record<string, unknown>);
     const rsiSubagents = ctx.get("subagents");
     // 任务集惰性缓存（按 experimentId 分键）：per-scope 优先
     // `<root>/eval/<experimentId>/tasks.v1.jsonl`，缺失才回退全局文件。
-    // 修复 v2.3 硬编码只读全局文件导致多项目/多竞赛隔离下看不到专属任务集的 Bug。
+    // v2.4.2 F-10：走共享 loadScopedEvalTasks（修复 Windows 下冒号 scope
+    // 路径无效导致的静默回退全局）。
     const rsiTasksCache = new Map<string, Promise<EvalTask[]>>();
     const loadRsiTasks = (experimentId?: string): Promise<EvalTask[]> => {
       const key = experimentId ?? "";
       let p = rsiTasksCache.get(key);
       if (!p) {
-        const scoped = experimentId
-          ? scopedEvalTasksPath(config.storageRoot, experimentId)
-          : null;
-        p = (async () => {
-          if (scoped) {
-            const scopedTasks = await loadEvalTasksIfExists(scoped);
-            if (scopedTasks.length > 0) return scopedTasks;
-          }
-          return loadEvalTasksIfExists(defaultEvalTasksPath(config.storageRoot));
-        })().catch((err: unknown) => {
+        p = loadScopedEvalTasks(config.storageRoot, experimentId).catch((err: unknown) => {
           ctx.logger.warn(`[self-evolution] rsi task load failed: ${(err as Error).message}`);
           return [] as EvalTask[];
         });
@@ -724,6 +736,7 @@ export function apply(
       },
       ...(rsiSubagents ? { subagents: rsiSubagents } : {}),
       ...(rsiExecutor ? { codeEval: { run: (input: Parameters<WorkspaceExecutor["run"]>[0]) => rsiExecutor.run(input) } } : {}),
+      budgetGuard,
       signal: rsiController.signal,
       judgeFactory: (agent) =>
         agent && rsiSubagents
@@ -1132,21 +1145,37 @@ export function apply(
       }
 
       if (activeReflectionBySession.has(key)) return;
+      // v2.4.2 F-18：每日 LLM 预算硬熔断——预算耗尽后不再发起反思调用。
+      const reflectionBudget = budgetGuard.check();
+      if (!reflectionBudget.allowed) {
+        ctx.logger.warn(
+          `[self-evolution] reflection skipped: ${reflectionBudget.reason ?? "daily LLM budget exhausted"}`,
+        );
+        return;
+      }
       const reflector = reflectors.get(key) ?? createReflector();
       putCapped(reflectors, key, reflector);
       const controller = new AbortController();
       reflectionControllers.add(controller);
+      let reflectionInputTokens = 0;
       const operation = reflector.onTurn({
         subagents,
         parent: agent,
         signal: controller.signal,
         experimentId: workspaceExperimentId(agent),
         // v0.4.2 惰性：只在反思触发的轮次构建 transcript（默认 10 轮一次）。
-        transcript: () => recentTranscript(session, config.reflectEvery),
+        transcript: () => {
+          const transcript = recentTranscript(session, config.reflectEvery);
+          // 保守估算输入 token（4 字符/token），用于每日 USD 预算熔断。
+          reflectionInputTokens = Math.ceil(transcript.length / 4);
+          return transcript;
+        },
       });
       reflectionOperations.add(operation);
       putCapped(activeReflectionBySession, key, operation);
-      void operation.catch((err) => {
+      void operation.then((didReflect) => {
+        if (didReflect) budgetGuard.record(reflectionInputTokens, 1024);
+      }).catch((err) => {
         // eslint-disable-next-line no-console
         console.warn(`[self-evolution] onTurn failed: ${(err as Error).message}`);
       }).finally(() => {

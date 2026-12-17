@@ -95,6 +95,10 @@ describe("executor score parsing", () => {
     expect(parseTestScore("3 passed, 1 failed", "", 1)?.score).toBeCloseTo(0.75);
     expect(parseTestScore("", "2 failed, 1 error", 1).score).toBe(0);
     expect(parseTestScore("ok  3 tests", "", 0).score).toBe(1);
+    // v2.4.2 F-11 接线：Vitest 多行汇总必须取 `Tests` 行而非 `Test Files` 行。
+    expect(
+      parseTestScore(" Test Files  1 failed | 4 passed (5)\n      Tests  2 failed | 40 passed (42)", "", 1).score,
+    ).toBeCloseTo(40 / 42, 5);
   });
 
   it("falls back to exit code when no counters appear", () => {

@@ -1,75 +1,33 @@
 /**
- * 增量 LLM 成本估算模型。
- *
- * 当前自进化系统的增量 LLM 成本唯一来源是 **reflector 反射子 agent**
- * （每 turnInterval 轮 spawn 一次，摘要转录 → 1-3 facts）。G2 评测当前为
- * 规则代理（零 LLM），P+ 模板为本地函数（零 LLM）——这两项若后续接真实
- * LLM，通过 g2Eval 参数计入。
- *
- * 纯函数、可单测。方法=estimate（抽样日志核算待 S1-5 traces 落盘后复测，
- * 本模型给出配置驱动的保守估算）。
+ * 增量 LLM 成本估算模型 + 每日成本硬熔断（v2.4.2）。
  */
 export interface ReflectionCostModel {
-  /** 每日工作轮数（turns/day）。 */
   turnsPerDay: number;
-  /** 反射间隔轮数（reflector turnInterval）。 */
   turnInterval: number;
-  /** 每次反射子 agent 输入 token（transcript + prompt）。 */
   inputTokensPerReflection: number;
-  /** 每次反射子 agent 输出 token（1-3 facts 摘要）。 */
   outputTokensPerReflection: number;
-  /** 输入单价 $/M tokens（保守取贵档）。 */
   inputCostPerMTok: number;
-  /** 输出单价 $/M tokens（保守取贵档）。 */
   outputCostPerMTok: number;
-  /** 可选：G2 LLM 评测每日调用（当前 0）。 */
   g2EvalCallsPerDay?: number;
-  /** 可选：每次 G2 评测 token 用量。 */
   g2EvalTokensPerCall?: number;
 }
-
 export interface ReflectionCostEstimate {
-  /** 每日反射次数。 */
   reflectionsPerDay: number;
-  /** 反射输入 token/天。 */
   inputTokensPerDay: number;
-  /** 反射输出 token/天。 */
   outputTokensPerDay: number;
-  /** G2 评测调用/天（当前 0）。 */
   g2EvalCallsPerDay: number;
-  /** 每日增量 LLM 成本（$）。 */
   dailyCost: number;
 }
+export const DEFAULT_PRICES = { inputCostPerMTok: 0.15, outputCostPerMTok: 0.6 } as const;
 
-/** 中等价位模型单价（$0.15/M in, $0.6/M out，如 gpt-4o-mini/deepseek 档）。 */
-export const DEFAULT_PRICES = {
-  inputCostPerMTok: 0.15,
-  outputCostPerMTok: 0.6,
-} as const;
-
-export function estimateDailyLlmCost(
-  model: ReflectionCostModel,
-): ReflectionCostEstimate {
-  const reflectionsPerDay = Math.max(
-    0,
-    Math.ceil(model.turnsPerDay / model.turnInterval),
-  );
-  const inputTokensPerDay =
-    reflectionsPerDay * model.inputTokensPerReflection;
-  const outputTokensPerDay =
-    reflectionsPerDay * model.outputTokensPerReflection;
+export function estimateDailyLlmCost(model: ReflectionCostModel): ReflectionCostEstimate {
+  const reflectionsPerDay = Math.max(0, Math.ceil(model.turnsPerDay / model.turnInterval));
+  const inputTokensPerDay = reflectionsPerDay * model.inputTokensPerReflection;
+  const outputTokensPerDay = reflectionsPerDay * model.outputTokensPerReflection;
   const g2EvalCallsPerDay = model.g2EvalCallsPerDay ?? 0;
   const g2EvalTokens = model.g2EvalTokensPerCall ?? 0;
-
-  const reflectionCost =
-    (inputTokensPerDay / 1e6) * model.inputCostPerMTok +
-    (outputTokensPerDay / 1e6) * model.outputCostPerMTok;
-  const g2Cost =
-    g2EvalCallsPerDay === 0
-      ? 0
-      : ((g2EvalCallsPerDay * g2EvalTokens) / 1e6) *
-        (model.inputCostPerMTok + model.outputCostPerMTok);
-
+  const reflectionCost = (inputTokensPerDay / 1e6) * model.inputCostPerMTok + (outputTokensPerDay / 1e6) * model.outputCostPerMTok;
+  const g2Cost = g2EvalCallsPerDay === 0 ? 0 : ((g2EvalCallsPerDay * g2EvalTokens) / 1e6) * (model.inputCostPerMTok + model.outputCostPerMTok);
   return {
     reflectionsPerDay,
     inputTokensPerDay,
@@ -77,4 +35,93 @@ export function estimateDailyLlmCost(
     g2EvalCallsPerDay,
     dailyCost: Math.round((reflectionCost + g2Cost) * 1e6) / 1e6,
   };
+}
+
+export interface DailyBudgetConfig {
+  dailyBudgetUsd: number;
+  dailyMaxCalls: number;
+  inputCostPerMTok?: number;
+  outputCostPerMTok?: number;
+  now?: () => number;
+}
+export interface DailyBudgetSnapshot {
+  dayUtc: string;
+  calls: number;
+  inputTokens: number;
+  outputTokens: number;
+  spentUsd: number;
+  tripped: boolean;
+  reason?: string;
+}
+export const DEFAULT_DAILY_BUDGET: DailyBudgetConfig = {
+  dailyBudgetUsd: 0.5,
+  dailyMaxCalls: 100,
+  inputCostPerMTok: DEFAULT_PRICES.inputCostPerMTok,
+  outputCostPerMTok: DEFAULT_PRICES.outputCostPerMTok,
+};
+
+function utcDayKey(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+export class DailyBudgetGuard {
+  private readonly cfg: DailyBudgetConfig;
+  private dayUtc: string;
+  private calls = 0;
+  private inputTokens = 0;
+  private outputTokens = 0;
+  private spentUsd = 0;
+
+  constructor(config: Partial<DailyBudgetConfig> = {}) {
+    this.cfg = { ...DEFAULT_DAILY_BUDGET, ...config };
+    this.dayUtc = utcDayKey((this.cfg.now ?? Date.now)());
+  }
+
+  private rollDayIfNeeded(): void {
+    const today = utcDayKey((this.cfg.now ?? Date.now)());
+    if (today !== this.dayUtc) {
+      this.dayUtc = today;
+      this.calls = 0;
+      this.inputTokens = 0;
+      this.outputTokens = 0;
+      this.spentUsd = 0;
+    }
+  }
+
+  check(): { allowed: boolean; reason?: string } {
+    this.rollDayIfNeeded();
+    if (this.cfg.dailyMaxCalls > 0 && this.calls >= this.cfg.dailyMaxCalls) {
+      return { allowed: false, reason: `daily call limit reached (${this.calls}/${this.cfg.dailyMaxCalls} on ${this.dayUtc})` };
+    }
+    if (this.cfg.dailyBudgetUsd > 0 && this.spentUsd >= this.cfg.dailyBudgetUsd) {
+      return { allowed: false, reason: `daily USD budget exhausted ($${this.spentUsd.toFixed(4)}/$${this.cfg.dailyBudgetUsd.toFixed(2)} on ${this.dayUtc})` };
+    }
+    return { allowed: true };
+  }
+
+  record(inputTokens: number, outputTokens: number): DailyBudgetSnapshot {
+    this.rollDayIfNeeded();
+    const inTok = Math.max(0, inputTokens);
+    const outTok = Math.max(0, outputTokens);
+    this.calls += 1;
+    this.inputTokens += inTok;
+    this.outputTokens += outTok;
+    this.spentUsd +=
+      (inTok / 1e6) * (this.cfg.inputCostPerMTok ?? DEFAULT_PRICES.inputCostPerMTok) +
+      (outTok / 1e6) * (this.cfg.outputCostPerMTok ?? DEFAULT_PRICES.outputCostPerMTok);
+    return this.snapshot();
+  }
+
+  snapshot(): DailyBudgetSnapshot {
+    const status = this.check();
+    return {
+      dayUtc: this.dayUtc,
+      calls: this.calls,
+      inputTokens: this.inputTokens,
+      outputTokens: this.outputTokens,
+      spentUsd: Math.round(this.spentUsd * 1e6) / 1e6,
+      tripped: !status.allowed,
+      reason: status.reason,
+    };
+  }
 }

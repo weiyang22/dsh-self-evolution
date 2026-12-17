@@ -32,9 +32,12 @@ import type {
 import type { EvalTask } from "../g2-provider.js";
 import {
   loadEvalTasksIfExists,
+  loadScopedEvalTasks,
   scopedEvalTasksPath,
   defaultEvalTasksPath,
 } from "../g2-provider.js";
+import { updateBanditSafe } from "./state-scope.js";
+import type { DailyBudgetGuard } from "../cost.js";
 import { verifyEvidenceRefs } from "../evidence-gate.js";
 import type { SandboxRunner } from "./sandbox.js";
 import type { CascadeEvaluator, EvaluateInput } from "./evaluator.js";
@@ -57,7 +60,7 @@ import {
   selectTopK,
 } from "./archive.js";
 import { summarizeFailures, toFailureInsight } from "./taxonomy.js";
-import { ucb1Update, ucb1Select } from "./bandit.js";
+import { ucb1Select } from "./bandit.js";
 import type { ProposalStrategy } from "./bandit.js";
 import {
   applySearchReplaceDiff,
@@ -160,6 +163,8 @@ export interface RsiLoopDeps {
       workspaceRoot?: string;
     }) => Promise<{ score: number; parentScore: number; ok: boolean; detail: string } | null>;
   };
+  /** v2.4.2 F-18：每日 LLM 预算熔断器（可选，注入后 tick 前 check、完成后记账）。 */
+  budgetGuard?: DailyBudgetGuard;
 }
 
 /** 单次 tick / approve / rollback 的会话上下文（来自命令或工具调用）。 */
@@ -196,12 +201,14 @@ export class RSILoop {
     return defaultEvalTasksPath(this.deps.store.root);
   }
 
-  /** 加载评测任务（per-scope 优先，空则回退全局；接线层与 tick 共用同一口径）。 */
+  /**
+   * 加载评测任务（per-scope 优先，空则回退全局；接线层与 tick 共用同一口径）。
+   * v2.4.2 F-10：走共享的 `loadScopedEvalTasks`，修复 scope 路径冒号
+   * （Windows 无效文件名）导致的静默回退全局。
+   */
   async loadTasks(tasksFile?: string): Promise<EvalTask[]> {
-    const explicit = this.evalTasksPath(tasksFile);
-    const tasks = await loadEvalTasksIfExists(explicit);
-    if (tasks.length > 0) return tasks;
-    return loadEvalTasksIfExists(defaultEvalTasksPath(this.deps.store.root));
+    if (tasksFile) return loadEvalTasksIfExists(tasksFile);
+    return loadScopedEvalTasks(this.deps.store.root, this.deps.experimentId);
   }
 
   /** 串行化入口：并发调用依次执行，不丢 generation / totalTicks。 */
@@ -217,6 +224,12 @@ export class RSILoop {
   private async tickInner(tasksFile?: string, session?: RsiSessionContext): Promise<TickResult> {
     const t0 = Date.now();
     const startedAt = new Date(t0).toISOString();
+    // v2.4.2 F-18：每日预算硬熔断——拒绝在成本上限之后继续发起 LLM 调用。
+    const budget = this.deps.budgetGuard?.check();
+    if (budget && !budget.allowed) {
+      this.log(`tick skipped: ${budget.reason ?? "daily LLM budget exhausted"}`);
+      throw new Error(`RSI tick blocked by budget guard: ${budget.reason ?? "daily LLM budget exhausted"}`);
+    }
     const errors: string[] = [];
     const archived: EvolutionVariant[] = [];
     let applied: string[] = [];
@@ -227,7 +240,7 @@ export class RSILoop {
     const experimentId = session?.experimentId ?? this.deps.experimentId;
     const workspaceRoot = session?.workspaceRoot ?? this.deps.workspaceRoot;
     const cfg = { ...DEFAULT_RSI_CONFIG, ...this.deps.config };
-    const state = await this.deps.store.getRsiState();
+    const state = await this.deps.store.getRsiState(experimentId);
     let variants = await this.deps.store.listVariants({
       limit: 0,
       ...(experimentId ? { experimentId } : {}),
@@ -427,7 +440,7 @@ export class RSILoop {
       0,
       ...archived.map((v) => (v.evalReport.passed ? v.metrics.quality : 0)),
     );
-    const banditNext = ucb1Update(state.bandit ?? {}, strategy, tickReward);
+    const banditNext = updateBanditSafe(state.bandit ?? {}, strategy, tickReward);
 
     const elites = computeCellElites(allBeforeMaintain);
     const best = bestPassedVariant(allBeforeMaintain);
@@ -479,7 +492,7 @@ export class RSILoop {
     await this.pruneArchive(state2, experimentId);
 
     const finishedAt = new Date().toISOString();
-    await this.deps.store.putRsiState(state2);
+    await this.deps.store.putRsiState(state2, experimentId);
     const run: RsiRunRecord = {
       runId: `run_${Date.now().toString(36)}_${randomUUID().slice(0, 8)}`,
       ...(experimentId ? { experimentId } : {}),
@@ -498,6 +511,8 @@ export class RSILoop {
       schemaVersion: "evolution.rsi-run.v1alpha1",
     };
     await this.deps.store.putRsiRun(run);
+    // 记账本次 tick 的 LLM 调用次数（token 级用量暂由宿主暴露后补充，F-18）。
+    this.deps.budgetGuard?.record(0, 0);
 
     return { run, variants: archived, stagnated };
   }

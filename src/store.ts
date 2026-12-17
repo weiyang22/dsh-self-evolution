@@ -31,6 +31,7 @@ import {
   SCHEMA_VERSIONS,
 } from "./types.js";
 import { contentHash, stableStringify } from "./security.js";
+import { ScopedRsiStateStore } from "./rsi/state-scope.js";
 import type { EvolutionAuditEvent } from "./types.js";
 
 import type {
@@ -103,6 +104,8 @@ export class EvolutionStore {
   private factsCache = new Map<string, EvolutionFact>();
   private skillsCache = new Map<string, EvolutionSkill>();
   private cacheLoaded = false;
+  /** v2.4.2 · per-workspace RSI state store (F-02). */
+  private readonly rsiStateStore: ScopedRsiStateStore;
 
   constructor(rootOrConfig: string | StoreConfig = DEFAULT_CONFIG.root) {
     if (typeof rootOrConfig === "string") {
@@ -111,6 +114,7 @@ export class EvolutionStore {
       this.config = { ...DEFAULT_CONFIG, ...rootOrConfig };
     }
     this.rootDir = path.resolve(this.config.root);
+    this.rsiStateStore = new ScopedRsiStateStore(path.join(this.rootDir, "rsi"));
   }
 
   /** 档案根目录（只读访问器；RSI loop 用它定位评测任务文件）。 */
@@ -1178,16 +1182,17 @@ export class EvolutionStore {
     return updated;
   }
 
-  /** 读取/写入 RSI 循环状态（单文件，原子写）。 */
-  async getRsiState(): Promise<RsiLoopState> {
-    const rec = await readJsonOrNull<RsiLoopState>(
-      path.join(this.rootDir, "rsi", "state.json"),
-    );
-    return rec ?? { generation: 0, totalTicks: 0, elites: {} };
+  /**
+   * 读取/写入 RSI 循环状态（v2.4.2：按工作区隔离 + 跨进程文件锁，F-02/F-13）。
+   * 不传 experimentId 时读写 legacy `state.json`（default 作用域）。
+   */
+  async getRsiState(experimentId?: string): Promise<RsiLoopState> {
+    const rec = await this.rsiStateStore.get(experimentId);
+    return { ...rec, generation: rec.generation ?? 0, totalTicks: rec.totalTicks ?? 0, elites: rec.elites ?? {} };
   }
 
-  async putRsiState(state: RsiLoopState): Promise<void> {
-    await this.atomicWrite("rsi/state.json", state);
+  async putRsiState(state: RsiLoopState, experimentId?: string): Promise<void> {
+    await this.rsiStateStore.put(state, experimentId);
   }
 
   /**
@@ -1303,7 +1308,7 @@ export class EvolutionStore {
  * 丢 undefined，键序无关）。verify 失败 = 记录被手改或写入损坏。
  */
 /** v0.5.0 · variant 哈希形态：全量字段（status 变更即重算，见 updateVariantStatus）。 */
-function variantPayloadForHash(v: EvolutionVariant): unknown {
+export function variantPayloadForHash(v: EvolutionVariant): unknown {
   return {
     variantId: v.variantId,
     experimentId: v.experimentId,
