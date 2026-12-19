@@ -2,6 +2,37 @@
 
 本项目的所有重要变更记录在此文件中。
 
+## 2.5.2 (2026-12-20) · Final Consolidated Release：跨宿主 MCP 桥接 + 并发/预算/极性加固
+
+依据 `dsh-self-evolution-v2.5.2-final.zip` 升级包完成落地（详见 `CHANGELOG-v2.5.2.md`
+与 `review&fix.md`）：
+
+### 跨宿主自然语言 MCP 桥接（DSH / Codex / Antigravity）
+- `src/mcp-server-cli.ts` 正式读取 `EVOLUTION_STORAGE_ROOT` / `EVOLUTION_WORKSPACE` /
+  `EVOLUTION_STORAGE_BACKEND` / `EVOLUTION_MCP_WRITABLE`；`--workspace "."` 与宿主
+  `cwd` 统一 `path.resolve()` 归一，三端推导出完全一致的 `workspace:<24hex>` 作用域。
+- `src/mcp-server.ts` 自动探测 `<storageRoot>/evolution.db`（`--backend auto|file|sqlite`），
+  每次工具调用结束即关闭 SQLite 句柄；透传自然语言使用引导（MCP `instructions`）。
+- 可选 `--writable` 开放 `evolution_record`，复用 DSH 同一套 G1 证据门禁、极性去重与审计链。
+
+### 存储与并发加固（v2.5.1 合并）
+- SQLite 启用 `WAL + busy_timeout=5000`，事务升级为 `BEGIN IMMEDIATE`，新增原子
+  `updateRsiState()`（消除多进程丢 tick）。
+- 文件后端 `ScopedRsiStateStore.update()` 原子读改写 + 抖动退避 + 死锁回收 + 损坏隔离。
+- `PersistentBudgetGuard` 跨进程持久化每日预算熔断：原子 `tryReserve` /
+  `commitReservation` / `releaseReservation`、CJK 感知 token 估算、损坏账本 Fail-Closed。
+- 条件感知极性冲突引擎 `src/dedup-polarity.ts`；ANSI 安全得分解析器与单调 RSI
+  best-quality（`computeNextRsiState`）。
+
+### 落地说明
+- 升级包内的 `patches/v2.4.2-to-v2.5.2-wiring.patch` 无法直接套用（非 git 仓库且
+  hunk 上下文/行号与本仓 v2.4.2 基线存在偏差），已按补丁语义手工完成
+  `src/sqlite-store.ts` / `src/store.ts` / `src/rsi/loop.ts` / `src/index.ts` 的接线。
+- 修正三处升级包与既有回归预期的偏差：`assertRsiStoreSupported` 错误信息保留
+  `SqliteRsiStore` 关键字、`findDuplicate` 对互补条件分支显式返回
+  `polarityConflict: false`、`parseMcpCliArgs` 以 `currentCwd` 解析相对工作区。
+- 验证：`pnpm check` 全绿（42 个测试文件 / 385 个用例通过，tsc + build 通过）。
+
 ## 2.4.2 (2026-12-18) · 深度审查修复落地：RSI/SQLite 接线、跨进程隔离、成本熔断与 MCP 修复
 
 依据 `dsh-self-evolution-2.4.2-release.zip` 的 `fix_review.md`（F-01～F-18）

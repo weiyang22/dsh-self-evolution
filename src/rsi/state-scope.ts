@@ -1,20 +1,25 @@
 /**
- * v2.4.2 · 修复 Bugs #1, #2, #3, #7 的可复用核心原语：
- * - `assertRsiStoreSupported(store)`：启动期校验 store 是否实现 RSI 接口
- * - `rsiStateFilename(experimentId)`：按工作区生成跨平台安全的独立 RSI state 文件名
- * - `ScopedRsiStateStore`：结合 `withFileLock` 实现跨进程安全、按工作区隔离的 `rsi/state-<scope>.json` 读写
- * - `updateBanditSafe(state, strategy, reward)`：FIX 模式绝不污染 UCB1 bandit
+ * v2.5.2 · 工作区作用域、跨进程原子锁状态存储与安全 Bandit 原语。
  */
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
-import { PROPOSAL_STRATEGIES, ucb1Update, type BanditState, type ProposalStrategy } from "./bandit.js";
+import {
+  PROPOSAL_STRATEGIES,
+  ucb1Update,
+  type BanditState,
+  type ProposalStrategy,
+} from "./bandit.js";
 import { sanitizeScopeDirName } from "../g2-provider.js";
-import { withFileLock } from "../file-lock.js";
+import { withFileLock, type FileLockOptions } from "../file-lock.js";
 import { stableStringify } from "../security.js";
 import type { RsiLoopState } from "../types.js";
 
 const VALID_STRATEGIES = new Set<string>(PROPOSAL_STRATEGIES);
+
+export function sanitizeScopeSegment(experimentId: string): string {
+  return sanitizeScopeDirName(experimentId);
+}
 
 export function assertRsiStoreSupported(store: Record<string, unknown>): void {
   const required = [
@@ -36,8 +41,9 @@ export function assertRsiStoreSupported(store: Record<string, unknown>): void {
 }
 
 export function rsiStateFilename(experimentId?: string): string {
-  if (!experimentId || experimentId === "default") return "state.json";
-  return `state-${sanitizeScopeDirName(experimentId)}.json`;
+  const trimmed = experimentId?.trim();
+  if (!trimmed || trimmed === "default") return "state.json";
+  return `state-${sanitizeScopeDirName(trimmed)}.json`;
 }
 
 export function updateBanditSafe(
@@ -48,12 +54,34 @@ export function updateBanditSafe(
   if (!VALID_STRATEGIES.has(strategy)) {
     return state;
   }
-  return ucb1Update(state, strategy, reward);
+  const safeReward = Number.isFinite(reward) ? Math.max(0, Math.min(1, reward)) : 0;
+  return ucb1Update(state, strategy, safeReward);
 }
 
-/**
- * 跨进程安全、按工作区隔离的 RSI 状态文件读写器（替代全局单文件 `rsi/state.json`）。
- */
+function normalizeState(parsed: Partial<RsiLoopState>): RsiLoopState {
+  return {
+    generation:
+      typeof parsed.generation === "number" && Number.isFinite(parsed.generation)
+        ? parsed.generation
+        : 0,
+    totalTicks:
+      typeof parsed.totalTicks === "number" && Number.isFinite(parsed.totalTicks)
+        ? parsed.totalTicks
+        : 0,
+    ...(parsed.lastTickAt ? { lastTickAt: parsed.lastTickAt } : {}),
+    ...(parsed.bestVariantId ? { bestVariantId: parsed.bestVariantId } : {}),
+    ...(typeof parsed.bestQuality === "number" && Number.isFinite(parsed.bestQuality)
+      ? { bestQuality: parsed.bestQuality }
+      : {}),
+    elites: parsed.elites ?? {},
+    bandit: parsed.bandit ?? {},
+  };
+}
+
+function emptyState(): RsiLoopState {
+  return { generation: 0, totalTicks: 0, elites: {}, bandit: {} };
+}
+
 export class ScopedRsiStateStore {
   constructor(private readonly rsiDir: string) {}
 
@@ -61,28 +89,70 @@ export class ScopedRsiStateStore {
     return path.join(this.rsiDir, rsiStateFilename(experimentId));
   }
 
-  async get(experimentId?: string): Promise<RsiLoopState> {
-    const file = this.filePath(experimentId);
+  private async readUnlocked(file: string, quarantineCorrupt: boolean): Promise<RsiLoopState> {
+    let raw: string;
     try {
-      const raw = await readFile(file, "utf8");
-      return JSON.parse(raw) as RsiLoopState;
+      raw = await readFile(file, "utf8");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return emptyState();
+      throw err;
+    }
+    try {
+      return normalizeState(JSON.parse(raw) as Partial<RsiLoopState>);
     } catch {
-      return { generation: 0, totalTicks: 0 };
+      if (quarantineCorrupt) {
+        await rename(file, `${file}.corrupt-${Date.now()}`).catch(() => undefined);
+      }
+      return emptyState();
     }
   }
 
-  async put(state: RsiLoopState, experimentId?: string): Promise<void> {
-    const file = this.filePath(experimentId);
+  private async writeUnlocked(file: string, state: RsiLoopState): Promise<void> {
     await mkdir(this.rsiDir, { recursive: true });
-    await withFileLock(`${file}.lock`, async () => {
-      const tmp = `${file}.tmp-${process.pid}-${randomUUID()}`;
-      try {
-        await writeFile(tmp, stableStringify(state), "utf8");
-        await rename(tmp, file);
-      } catch (err) {
-        await rm(tmp, { force: true }).catch(() => undefined);
-        throw err;
-      }
-    });
+    const tmp = `${file}.tmp-${process.pid}-${randomUUID()}`;
+    try {
+      await writeFile(tmp, stableStringify(state), "utf8");
+      await rename(tmp, file);
+    } catch (err) {
+      await rm(tmp, { force: true }).catch(() => undefined);
+      throw err;
+    }
+  }
+
+  async get(experimentId?: string): Promise<RsiLoopState> {
+    return this.readUnlocked(this.filePath(experimentId), false);
+  }
+
+  async put(
+    state: RsiLoopState,
+    experimentId?: string,
+    lockOptions?: FileLockOptions,
+  ): Promise<void> {
+    const file = this.filePath(experimentId);
+    await withFileLock(
+      `${file}.lock`,
+      async () => {
+        await this.writeUnlocked(file, state);
+      },
+      lockOptions,
+    );
+  }
+
+  async update(
+    experimentId: string | undefined,
+    updater: (current: RsiLoopState) => Promise<RsiLoopState> | RsiLoopState,
+    lockOptions?: FileLockOptions,
+  ): Promise<RsiLoopState> {
+    const file = this.filePath(experimentId);
+    return withFileLock(
+      `${file}.lock`,
+      async () => {
+        const current = await this.readUnlocked(file, true);
+        const next = await updater(current);
+        await this.writeUnlocked(file, next);
+        return next;
+      },
+      lockOptions,
+    );
   }
 }

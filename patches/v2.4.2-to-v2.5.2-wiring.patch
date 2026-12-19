@@ -1,0 +1,370 @@
+diff --git a/src/sqlite-store.ts b/src/sqlite-store.ts
+--- a/src/sqlite-store.ts
++++ b/src/sqlite-store.ts
+@@ -208,6 +208,11 @@
+     if (!isMemory) {
+       mkdirSync(path.dirname(file), { recursive: true });
+     }
+     this.db = new (databaseSyncCtor())(isMemory ? ":memory:" : file);
++    if (!isMemory) {
++      // v2.5.2: 启用 WAL + busy_timeout，消除多宿主（DSH/Codex/Antigravity）共享 evolution.db 写冲突
++      this.db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
++    }
+     this.createSchema();
+   }
+@@ -565,12 +570,15 @@
+   async updateSkillContent(
+     name: string,
+     next: {
+       content: string;
+       description?: string;
+       source?: string;
+       evalStatus?: SkillEvalStatus;
++      experimentId?: string;
+     },
+   ): Promise<EvolutionSkill> {
+     return this.withTransaction(() => {
+-      const rows = this.selectPayloads("skills", "created_at");
++      const rows = this.selectPayloads("skills", "created_at", next.experimentId);
+       const target = rows
+         .map((row) => JSON.parse(row.payload) as EvolutionSkill)
+         .find((skill) => skill.name === name);
+@@ -608,6 +616,18 @@
+     this.db
+       .prepare(
+         "INSERT OR REPLACE INTO rsi_state (experiment_id, updated_at, payload) VALUES (?, ?, ?)",
+       )
+       .run(experimentId, new Date().toISOString(), stableStringify(state));
+   }
++
++  /** v2.5.2: BEGIN IMMEDIATE 原子读改写，彻底消除多进程并发丢 tick（BUG-C1）。 */
++  async updateRsiState(
++    experimentId: string | undefined,
++    updater: (current: RsiLoopState) => RsiLoopState,
++  ): Promise<RsiLoopState> {
++    const scope = experimentId?.trim() || DEFAULT_EXPERIMENT_ID;
++    return this.withTransaction(() => {
++      const row = this.db
++        .prepare("SELECT payload FROM rsi_state WHERE experiment_id = ?")
++        .get(scope) as { payload: string } | undefined;
++      const cur: RsiLoopState = { generation: 0, totalTicks: 0, elites: {}, ...(row ? (JSON.parse(row.payload) as RsiLoopState) : {}) };
++      const next = updater(cur);
++      this.db
++        .prepare("INSERT OR REPLACE INTO rsi_state (experiment_id, updated_at, payload) VALUES (?, ?, ?)")
++        .run(scope, new Date().toISOString(), stableStringify(next));
++      return next;
++    });
++  }
+@@ -696,7 +716,8 @@
+   private withTransaction<T>(fn: () => T): T {
+-    this.db.exec("BEGIN");
++    // v2.5.2: BEGIN IMMEDIATE 在事务起点即获取 RESERVED 写锁，避免并发读写升级死锁
++    this.db.exec("BEGIN IMMEDIATE");
+     try {
+       const result = fn();
+       this.db.exec("COMMIT");
+
+diff --git a/src/store.ts b/src/store.ts
+--- a/src/store.ts
++++ b/src/store.ts
+@@ -579,10 +579,11 @@
+   async updateSkillContent(
+     name: string,
+     next: {
+       content: string;
+       description?: string;
+       source?: string;
+       evalStatus?: SkillEvalStatus;
++      experimentId?: string;
+     },
+   ): Promise<EvolutionSkill> {
+-    const all = await this.listSkills({ limit: 0 });
++    const all = await this.listSkills({ limit: 0, ...(next.experimentId ? { experimentId: next.experimentId } : {}) });
+     const target = all.find((s) => s.name === name);
+@@ -612,6 +613,14 @@
+   async putRsiState(state: RsiLoopState, experimentId?: string): Promise<void> {
+     await this.rsiStateStore.put(state, experimentId);
+   }
++
++  /** v2.5.2: 跨进程文件锁保护的原子读改写，彻底消除多进程并发丢 tick。 */
++  async updateRsiState(
++    experimentId: string | undefined,
++    updater: (current: RsiLoopState) => Promise<RsiLoopState> | RsiLoopState,
++  ): Promise<RsiLoopState> {
++    return this.rsiStateStore.update(experimentId, updater);
++  }
+
+diff --git a/src/rsi/loop.ts b/src/rsi/loop.ts
+--- a/src/rsi/loop.ts
++++ b/src/rsi/loop.ts
+@@ -34,8 +34,9 @@
+ import {
+   loadEvalTasksIfExists,
+   loadScopedEvalTasks,
+   scopedEvalTasksPath,
+   defaultEvalTasksPath,
+ } from "../g2-provider.js";
+-import { updateBanditSafe } from "./state-scope.js";
+ import type { DailyBudgetGuard } from "../cost.js";
++import type { PersistentBudgetGuard } from "./budget-ledger.js";
++import { computeNextRsiState, guardAutonomousLlmCall } from "../v250-wiring.js";
+@@ -162,6 +163,8 @@
+   /** v2.4.2 F-18：每日 LLM 预算熔断器（可选，向后兼容既有单测）。 */
+   budgetGuard?: DailyBudgetGuard;
++  /** v2.5.2：跨进程持久化 + 原子预留预算熔断器（优先于内存版 budgetGuard）。 */
++  persistentBudgetGuard?: PersistentBudgetGuard;
+ }
+@@ -183,16 +186,16 @@
+-  private evalTasksPath(tasksFile: string | undefined): string {
+-    const scope = this.deps.experimentId;
++  private evalTasksPath(tasksFile: string | undefined, scopeOverride?: string): string {
++    const scope = scopeOverride ?? this.deps.experimentId;
+     if (tasksFile) return tasksFile;
+     if (scope) return scopedEvalTasksPath(this.deps.store.root, scope);
+     return defaultEvalTasksPath(this.deps.store.root);
+   }
+-  async loadTasks(tasksFile?: string): Promise<EvalTask[]> {
++  async loadTasks(tasksFile?: string, scopeOverride?: string): Promise<EvalTask[]> {
+     if (tasksFile) return loadEvalTasksIfExists(tasksFile);
+-    return loadScopedEvalTasks(this.deps.store.root, this.deps.experimentId);
++    return loadScopedEvalTasks(this.deps.store.root, scopeOverride ?? this.deps.experimentId);
+   }
+@@ -208,11 +211,22 @@
+   private async tickInner(tasksFile?: string, session?: RsiSessionContext): Promise<TickResult> {
+     const t0 = Date.now();
+     const startedAt = new Date(t0).toISOString();
+-    const budget = this.deps.budgetGuard?.check();
+-    if (budget && !budget.allowed) {
+-      this.log(`tick skipped: ${budget.reason ?? "daily LLM budget exhausted"}`);
+-      throw new Error(`RSI tick blocked by budget guard: ${budget.reason ?? "daily LLM budget exhausted"}`);
++    // v2.5.2: 优先走跨进程原子预留门禁（防 TOCTOU + 重启不归零 + 损坏 Fail-Closed）
++    const persistentGate = this.deps.persistentBudgetGuard
++      ? await guardAutonomousLlmCall(this.deps.persistentBudgetGuard, "rsi-proposer", 0.005)
++      : undefined;
++    if (persistentGate && !persistentGate.check.allowed) {
++      this.log(`tick skipped: ${persistentGate.check.reason ?? "daily LLM budget exhausted"}`);
++      throw new Error(`RSI tick blocked by budget guard: ${persistentGate.check.reason ?? "daily LLM budget exhausted"}`);
++    }
++    const legacyBudget = !persistentGate ? this.deps.budgetGuard?.check() : undefined;
++    if (legacyBudget && !legacyBudget.allowed) {
++      this.log(`tick skipped: ${legacyBudget.reason ?? "daily LLM budget exhausted"}`);
++      throw new Error(`RSI tick blocked by budget guard: ${legacyBudget.reason ?? "daily LLM budget exhausted"}`);
+     }
++    let committedBudget = false;
++    try {
+@@ -255,7 +269,7 @@
+-    const tasks = await this.loadTasks(tasksFile);
++    const tasks = await this.loadTasks(tasksFile, experimentId);
+@@ -370,19 +384,23 @@
+     const elites = computeCellElites(allBeforeMaintain);
+     const best = bestPassedVariant(allBeforeMaintain);
+-    const state2: RsiLoopState = {
+-      generation: nextGeneration,
+-      totalTicks: state.totalTicks + 1,
+-      lastTickAt: new Date().toISOString(),
+-      bandit: banditNext,
+-      elites,
+-      ...(best
+-        ? { bestVariantId: best.variantId, bestQuality: best.metrics.quality }
+-        : state.bestVariantId
+-          ? { bestVariantId: state.bestVariantId, ...(state.bestQuality !== undefined ? { bestQuality: state.bestQuality } : {}) }
+-          : {}),
+-    };
++    // v2.5.2: 单调 bestQuality + 幽灵 bestVariantId 清洗 + FIX 隔离 + 原子状态提交
++    const computeNext = (cur: RsiLoopState): RsiLoopState =>
++      computeNextRsiState({
++        prevState: cur,
++        strategy,
++        archivedThisTick: archived,
++        allScopedVariants: allBeforeMaintain,
++        elites,
++        ...(best ? { bestPassed: best } : {}),
++      });
++    const state2 =
++      typeof this.deps.store.updateRsiState === "function"
++        ? await this.deps.store.updateRsiState(experimentId, computeNext)
++        : computeNext(state);
++    if (typeof this.deps.store.updateRsiState !== "function") {
++      await this.deps.store.putRsiState(state2, experimentId);
++    }
+@@ -418,7 +436,12 @@
+-    this.deps.budgetGuard?.record(0, 0);
++    // v2.5.2: 按真实字符估算 token 结算（修复 v2.4.2 record(0, 0) 永不扣 USD 的缺陷）
++    const estIn = Math.ceil(proposalChars * 0.7 / 4);
++    const estOut = Math.ceil(proposalChars * 0.3 / 4);
++    if (persistentGate) {
++      await persistentGate.commitUsage({ inputTokens: estIn, outputTokens: estOut });
++      committedBudget = true;
++    } else {
++      this.deps.budgetGuard?.record(estIn, estOut);
++    }
+     return { run, variants: archived, stagnated };
++    } finally {
++      if (persistentGate && !committedBudget) {
++        await persistentGate.release();
++      }
++    }
+   }
+@@ -525,7 +548,7 @@
+-    const materialized = await this.materializeProposal(proposal, parent);
++    const materialized = await this.materializeProposal(proposal, parent, experimentId);
+@@ -544,7 +567,7 @@
+-    const evidence = await this.benchmarkEvidence();
++    const evidence = await this.benchmarkEvidence(experimentId);
+@@ -608,7 +631,7 @@
+     source: "rsi-loop",
+     evidenceRefs: proposal.evidenceRefs?.length ? proposal.evidenceRefs : evidence,
+-    ...(this.deps.experimentId ? { experimentId: this.deps.experimentId } : {}),
++    ...(experimentId ? { experimentId } : {}),
+@@ -631,12 +654,13 @@
+   private async materializeProposal(
+     proposal: RsiProposal,
+     parent: EvolutionVariant | null,
++    experimentId?: string,
+   ): Promise<string> {
+     if (proposal.changeType !== "diff") return proposal.change;
+     let base: string | null = null;
+     if (parent && parent.kind === proposal.kind && parent.target === proposal.target) {
+       base = parent.payload;
+     } else if (proposal.kind === "skill") {
+-      const skills = await this.deps.store.listSkills({ limit: 0 });
++      const skills = await this.deps.store.listSkills({ limit: 0, ...(experimentId ? { experimentId } : {}) });
+       base = skills.find((s) => s.name === proposal.target)?.content ?? null;
+     }
+@@ -686,6 +710,7 @@
+     await this.deps.store.updateSkillContent(target.name, {
+       content: variant.payload,
+       description,
+       source: "rsi-loop:applied",
+       evalStatus: "pending-eval",
++      experimentId: variant.experimentId,
+     });
+@@ -757,6 +782,7 @@
+     await this.deps.store.updateSkillContent(variant.target, {
+       content: variant.snapshotBefore,
+       ...(variant.descriptionBefore !== undefined ? { description: variant.descriptionBefore } : {}),
+       source: "rsi-loop:rollback",
+       evalStatus: "verified",
++      experimentId: variant.experimentId,
+     });
+@@ -789,8 +815,8 @@
+-  private async benchmarkEvidence(): Promise<EvidenceRef[]> {
+-    const file = this.evalTasksPath(undefined);
++  private async benchmarkEvidence(experimentId?: string): Promise<EvidenceRef[]> {
++    const file = this.evalTasksPath(undefined, experimentId);
+
+diff --git a/src/index.ts b/src/index.ts
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -47,12 +47,9 @@
+ import {
+   buildProbeTasks,
+   dedupeTasks,
+-  defaultEvalTasksPath,
+   evaluateSkillAgainstTasks,
+   evaluateSkillWithJudge,
+   interleaveTasks,
+-  loadEvalTasksIfExists,
+   loadScopedEvalTasks,
+-  scopedEvalTasksPath,
+   type EvalTask,
+ } from "./g2-provider.js";
+@@ -65,7 +62,8 @@
+ import { SandboxRunner } from "./rsi/sandbox.js";
+ import { WorkspaceExecutor } from "./rsi/executor.js";
+ import { assertRsiStoreSupported } from "./rsi/state-scope.js";
+-import { DailyBudgetGuard } from "./cost.js";
++import { PersistentBudgetGuard, estimateTextTokens } from "./rsi/budget-ledger.js";
++import { guardAutonomousLlmCall } from "./v250-wiring.js";
+@@ -286,9 +284,10 @@
+-  // v2.4.2 F-18：进程级每日 LLM 预算熔断（反射 + RSI tick 共用）。
+-  const budgetGuard = new DailyBudgetGuard({
++  // v2.5.2：跨进程持久化 + 原子预留每日 LLM 预算硬熔断（重启不归零、损坏 Fail-Closed）。
++  const persistentBudgetGuard = new PersistentBudgetGuard(config.storageRoot, {
+     dailyBudgetUsd: config.dailyBudgetUsd,
+     dailyMaxCalls: config.dailyMaxCalls,
+   });
+@@ -512,7 +511,7 @@
+     ...(rsiSubagents ? { subagents: rsiSubagents } : {}),
+     ...(rsiExecutor ? { codeEval: { run: (input: Parameters<WorkspaceExecutor["run"]>[0]) => rsiExecutor.run(input) } } : {}),
+-    budgetGuard,
++    persistentBudgetGuard,
+     signal: rsiController.signal,
+@@ -780,32 +779,43 @@
+       if (activeReflectionBySession.has(key)) return;
+-      // v2.4.2 F-18：每日 LLM 预算硬熔断——预算耗尽后不再发起反思调用。
+-      const reflectionBudget = budgetGuard.check();
+-      if (!reflectionBudget.allowed) {
+-        ctx.logger.warn(
+-          `[self-evolution] reflection skipped: ${reflectionBudget.reason ?? "daily LLM budget exhausted"}`,
+-        );
+-        return;
+-      }
+       const reflector = reflectors.get(key) ?? createReflector();
+       putCapped(reflectors, key, reflector);
+       const controller = new AbortController();
+       reflectionControllers.add(controller);
+       let reflectionInputTokens = 0;
+-      const operation = reflector.onTurn({
+-        subagents,
+-        parent: agent,
+-        signal: controller.signal,
+-        experimentId: workspaceExperimentId(agent),
+-        transcript: () => {
+-          const transcript = recentTranscript(session, config.reflectEvery);
+-          reflectionInputTokens = Math.ceil(transcript.length / 4);
+-          return transcript;
+-        },
+-      });
++      // v2.5.2：反思走跨进程原子预留（tryReserve → commitUsage / release），并采用 CJK 感知 token 估算
++      const operation = (async (): Promise<boolean> => {
++        const gate = await guardAutonomousLlmCall(persistentBudgetGuard, "reflector", 0.002);
++        if (!gate.check.allowed) {
++          ctx.logger.warn(
++            `[self-evolution] reflection skipped: ${gate.check.reason ?? "daily LLM budget exhausted"}`,
++          );
++          return false;
++        }
++        try {
++          const didReflect = await reflector.onTurn({
++            subagents,
++            parent: agent,
++            signal: controller.signal,
++            experimentId: workspaceExperimentId(agent),
++            transcript: () => {
++              const transcript = recentTranscript(session, config.reflectEvery);
++              reflectionInputTokens = estimateTextTokens(transcript);
++              return transcript;
++            },
++          });
++          if (didReflect) {
++            await gate.commitUsage({ inputTokens: reflectionInputTokens, outputTokens: 1024 });
++          } else {
++            await gate.release();
++          }
++          return didReflect;
++        } catch (err) {
++          await gate.release();
++          throw err;
++        }
++      })();
+       reflectionOperations.add(operation);
+       putCapped(activeReflectionBySession, key, operation);
+-      void operation.then((didReflect) => {
+-        if (didReflect) budgetGuard.record(reflectionInputTokens, 1024);
+-      }).catch((err) => {
++      void operation.catch((err) => {
+         console.warn(`[self-evolution] onTurn failed: ${(err as Error).message}`);
+       }).finally(() => {
+@@ -944,12 +954,10 @@
+         if (skill.sourceFactIds.length > 0) {
+           const scopeId = skill.experimentId ?? config.defaultExperimentId;
+-          const [scopedTasks, globalTasks] = await Promise.all([
+-            loadEvalTasksIfExists(scopedEvalTasksPath(config.storageRoot, scopeId)),
+-            scopeId === config.defaultExperimentId
+-              ? loadEvalTasksIfExists(defaultEvalTasksPath(config.storageRoot))
+-              : Promise.resolve([]),
+-          ]);
++          // v2.5.2: 统一走 loadScopedEvalTasks（修复 Windows 冒号 scope 路径在 G2 评测中失效）
++          const scopedTasks = await loadScopedEvalTasks(config.storageRoot, scopeId);
++          const globalTasks: EvalTask[] = [];

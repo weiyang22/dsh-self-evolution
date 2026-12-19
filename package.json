@@ -1,7 +1,7 @@
 {
   "name": "dsh-self-evolution",
-  "version": "2.4.2",
-  "description": "Evidence-driven, human-gated self-evolution plugin for DeepSeek Harness (DSH). Implements the evidence protocol (content_hash, schema_version, evidence_refs, protected_paths) on DSH's cordis ctx.",
+  "version": "2.5.2",
+  "description": "Evidence-driven, human-gated self-evolution plugin for DeepSeek Harness (DSH) with cross-host MCP bridge for Codex and Antigravity.",
   "type": "module",
   "main": "./lib/types/index.js",
   "types": "./lib/types/index.d.ts",
@@ -38,7 +38,8 @@
     "dsh-plugin",
     "self-evolution",
     "agent-memory",
-    "evidence-driven"
+    "evidence-driven",
+    "mcp"
   ],
   "dsh": {
     "bundle": {

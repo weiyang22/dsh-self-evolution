@@ -1,9 +1,5 @@
 /**
- * SQLite RSI 存储适配器（v2.4.2 — 从根源修复 Bug #1 与 Bug #2）。
- *
- * 为 `SqliteStore` 补齐全部 RSI 持久化表（`variants` / `rsi_runs` / `rsi_state`），
- * 且 `rsi_state` 天然以 `experiment_id` 为主键，彻底解决跨工作区状态覆盖问题。
- * 基于 Node 22 内建 `node:sqlite`（零 native 依赖），可直接混入或组合进 `SqliteStore`。
+ * v2.5.2 · SQLite RSI 存储适配器（WAL + busy_timeout + BEGIN IMMEDIATE 原子 RMW）。
  */
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
@@ -20,6 +16,8 @@ import {
 const EMPTY_RSI_STATE: RsiLoopState = {
   generation: 0,
   totalTicks: 0,
+  elites: {},
+  bandit: {},
 };
 
 export class SqliteRsiStore {
@@ -29,6 +27,9 @@ export class SqliteRsiStore {
 
   private initSchema(): void {
     this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA busy_timeout = 5000;
+
       CREATE TABLE IF NOT EXISTS variants (
         variant_id TEXT PRIMARY KEY,
         experiment_id TEXT NOT NULL,
@@ -53,6 +54,22 @@ export class SqliteRsiStore {
         payload TEXT NOT NULL
       );
     `);
+  }
+
+  private runImmediateTx<T>(fn: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const res = fn();
+      this.db.exec("COMMIT");
+      return res;
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // already rolled back
+      }
+      throw err;
+    }
   }
 
   async putVariant(
@@ -80,10 +97,9 @@ export class SqliteRsiStore {
       contentHash: contentHash(base),
     };
 
-    const stmt = this.db.prepare(
-      `INSERT OR REPLACE INTO variants (variant_id, experiment_id, created_at, payload) VALUES (?, ?, ?, ?)`,
-    );
-    stmt.run(variantId, experimentId, createdAt, stableStringify(record));
+    this.db
+      .prepare(`INSERT OR REPLACE INTO variants (variant_id, experiment_id, created_at, payload) VALUES (?, ?, ?, ?)`)
+      .run(variantId, experimentId, createdAt, stableStringify(record));
     return record;
   }
 
@@ -138,28 +154,41 @@ export class SqliteRsiStore {
     experimentId: string = DEFAULT_EXPERIMENT_ID,
   ): Promise<void> {
     this.db
-      .prepare(
-        `INSERT OR REPLACE INTO rsi_state (experiment_id, updated_at, payload) VALUES (?, ?, ?)`,
-      )
+      .prepare(`INSERT OR REPLACE INTO rsi_state (experiment_id, updated_at, payload) VALUES (?, ?, ?)`)
       .run(experimentId, new Date().toISOString(), stableStringify(state));
+  }
+
+  async updateRsiState(
+    experimentId: string | undefined,
+    updater: (current: RsiLoopState) => RsiLoopState,
+  ): Promise<RsiLoopState> {
+    const scope = experimentId?.trim() || DEFAULT_EXPERIMENT_ID;
+    return this.runImmediateTx(() => {
+      const row = this.db
+        .prepare(`SELECT payload FROM rsi_state WHERE experiment_id = ?`)
+        .get(scope) as { payload: string } | undefined;
+      const cur = row ? (JSON.parse(row.payload) as RsiLoopState) : { ...EMPTY_RSI_STATE };
+      const next = updater(cur);
+      this.db
+        .prepare(`INSERT OR REPLACE INTO rsi_state (experiment_id, updated_at, payload) VALUES (?, ?, ?)`)
+        .run(scope, new Date().toISOString(), stableStringify(next));
+      return next;
+    });
   }
 
   async putRsiRun(run: RsiRunRecord): Promise<RsiRunRecord> {
     const experimentId = run.experimentId ?? DEFAULT_EXPERIMENT_ID;
     this.db
-      .prepare(
-        `INSERT OR REPLACE INTO rsi_runs (run_id, experiment_id, started_at, payload) VALUES (?, ?, ?, ?)`,
-      )
+      .prepare(`INSERT OR REPLACE INTO rsi_runs (run_id, experiment_id, started_at, payload) VALUES (?, ?, ?, ?)`)
       .run(run.runId, experimentId, run.startedAt, stableStringify(run));
     return run;
   }
 
   async listRsiRuns(options: {
-    limit?: number;
+    limit: number;
     experimentId?: string;
-  } = {}): Promise<RsiRunRecord[]> {
-    const limit = options.limit ?? 20;
-    const { experimentId } = options;
+  }): Promise<RsiRunRecord[]> {
+    const { limit, experimentId } = options;
     const sql = experimentId
       ? limit > 0
         ? `SELECT payload FROM rsi_runs WHERE experiment_id = ? ORDER BY started_at DESC LIMIT ?`
@@ -167,7 +196,6 @@ export class SqliteRsiStore {
       : limit > 0
         ? `SELECT payload FROM rsi_runs ORDER BY started_at DESC LIMIT ?`
         : `SELECT payload FROM rsi_runs ORDER BY started_at DESC`;
-
     const stmt = this.db.prepare(sql);
     const rows = (
       experimentId
@@ -178,7 +206,6 @@ export class SqliteRsiStore {
           ? stmt.all(limit)
           : stmt.all()
     ) as Array<{ payload: string }>;
-
     return rows.map((r) => JSON.parse(r.payload) as RsiRunRecord);
   }
 }

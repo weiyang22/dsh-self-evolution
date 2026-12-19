@@ -36,8 +36,9 @@ import {
   scopedEvalTasksPath,
   defaultEvalTasksPath,
 } from "../g2-provider.js";
-import { updateBanditSafe } from "./state-scope.js";
 import type { DailyBudgetGuard } from "../cost.js";
+import type { PersistentBudgetGuard } from "./budget-ledger.js";
+import { computeNextRsiState, guardAutonomousLlmCall } from "../v250-wiring.js";
 import { verifyEvidenceRefs } from "../evidence-gate.js";
 import type { SandboxRunner } from "./sandbox.js";
 import type { CascadeEvaluator, EvaluateInput } from "./evaluator.js";
@@ -165,6 +166,8 @@ export interface RsiLoopDeps {
   };
   /** v2.4.2 F-18：每日 LLM 预算熔断器（可选，注入后 tick 前 check、完成后记账）。 */
   budgetGuard?: DailyBudgetGuard;
+  /** v2.5.2：跨进程持久化 + 原子预留预算熔断器（优先于内存版 budgetGuard）。 */
+  persistentBudgetGuard?: PersistentBudgetGuard;
 }
 
 /** 单次 tick / approve / rollback 的会话上下文（来自命令或工具调用）。 */
@@ -194,8 +197,8 @@ export class RSILoop {
 
   private readonly rng = (): number => (this.deps.rng ?? Math.random)();
 
-  private evalTasksPath(tasksFile: string | undefined): string {
-    const scope = this.deps.experimentId;
+  private evalTasksPath(tasksFile: string | undefined, scopeOverride?: string): string {
+    const scope = scopeOverride ?? this.deps.experimentId;
     if (tasksFile) return tasksFile;
     if (scope) return scopedEvalTasksPath(this.deps.store.root, scope);
     return defaultEvalTasksPath(this.deps.store.root);
@@ -206,9 +209,9 @@ export class RSILoop {
    * v2.4.2 F-10：走共享的 `loadScopedEvalTasks`，修复 scope 路径冒号
    * （Windows 无效文件名）导致的静默回退全局。
    */
-  async loadTasks(tasksFile?: string): Promise<EvalTask[]> {
+  async loadTasks(tasksFile?: string, scopeOverride?: string): Promise<EvalTask[]> {
     if (tasksFile) return loadEvalTasksIfExists(tasksFile);
-    return loadScopedEvalTasks(this.deps.store.root, this.deps.experimentId);
+    return loadScopedEvalTasks(this.deps.store.root, scopeOverride ?? this.deps.experimentId);
   }
 
   /** 串行化入口：并发调用依次执行，不丢 generation / totalTicks。 */
@@ -224,12 +227,21 @@ export class RSILoop {
   private async tickInner(tasksFile?: string, session?: RsiSessionContext): Promise<TickResult> {
     const t0 = Date.now();
     const startedAt = new Date(t0).toISOString();
-    // v2.4.2 F-18：每日预算硬熔断——拒绝在成本上限之后继续发起 LLM 调用。
-    const budget = this.deps.budgetGuard?.check();
-    if (budget && !budget.allowed) {
-      this.log(`tick skipped: ${budget.reason ?? "daily LLM budget exhausted"}`);
-      throw new Error(`RSI tick blocked by budget guard: ${budget.reason ?? "daily LLM budget exhausted"}`);
+    // v2.5.2: 优先走跨进程原子预留门禁（防 TOCTOU + 重启不归零 + 损坏 Fail-Closed）
+    const persistentGate = this.deps.persistentBudgetGuard
+      ? await guardAutonomousLlmCall(this.deps.persistentBudgetGuard, "rsi-proposer", 0.005)
+      : undefined;
+    if (persistentGate && !persistentGate.check.allowed) {
+      this.log(`tick skipped: ${persistentGate.check.reason ?? "daily LLM budget exhausted"}`);
+      throw new Error(`RSI tick blocked by budget guard: ${persistentGate.check.reason ?? "daily LLM budget exhausted"}`);
     }
+    const legacyBudget = !persistentGate ? this.deps.budgetGuard?.check() : undefined;
+    if (legacyBudget && !legacyBudget.allowed) {
+      this.log(`tick skipped: ${legacyBudget.reason ?? "daily LLM budget exhausted"}`);
+      throw new Error(`RSI tick blocked by budget guard: ${legacyBudget.reason ?? "daily LLM budget exhausted"}`);
+    }
+    let committedBudget = false;
+    try {
     const errors: string[] = [];
     const archived: EvolutionVariant[] = [];
     let applied: string[] = [];
@@ -282,7 +294,7 @@ export class RSILoop {
     let parent = sampleParent(pool, weights, this.rng);
     let parentSkill = this.skillFromVariant(parent);
 
-    const tasks = await this.loadTasks(tasksFile);
+    const tasks = await this.loadTasks(tasksFile, experimentId);
     const onlineSkills = (await this.deps.store.listSkills({ limit: 0, ...(experimentId ? { experimentId } : {}) }))
       .filter((s) => (s.evalStatus ?? "verified") === "verified")
       .map((s) => ({ name: s.name, description: s.description }));
@@ -435,27 +447,25 @@ export class RSILoop {
       limit: 0,
       ...(experimentId ? { experimentId } : {}),
     });
-    // v2.4：bandit 奖励 = 本轮是否产出通过变体 × 其 quality（无通过 = 0）。
-    const tickReward = Math.max(
-      0,
-      ...archived.map((v) => (v.evalReport.passed ? v.metrics.quality : 0)),
-    );
-    const banditNext = updateBanditSafe(state.bandit ?? {}, strategy, tickReward);
-
     const elites = computeCellElites(allBeforeMaintain);
     const best = bestPassedVariant(allBeforeMaintain);
-    const state2: RsiLoopState = {
-      generation: nextGeneration,
-      totalTicks: state.totalTicks + 1,
-      lastTickAt: new Date().toISOString(),
-      bandit: banditNext,
-      elites,
-      ...(best
-        ? { bestVariantId: best.variantId, bestQuality: best.metrics.quality }
-        : state.bestVariantId
-          ? { bestVariantId: state.bestVariantId, ...(state.bestQuality !== undefined ? { bestQuality: state.bestQuality } : {}) }
-          : {}),
-    };
+    // v2.5.2: 单调 bestQuality + 幽灵 bestVariantId 清洗 + FIX 隔离 + 原子状态提交
+    const computeNext = (cur: RsiLoopState): RsiLoopState =>
+      computeNextRsiState({
+        prevState: cur,
+        strategy,
+        archivedThisTick: archived,
+        allScopedVariants: allBeforeMaintain,
+        elites,
+        ...(best ? { bestPassed: best } : {}),
+      });
+    const state2 =
+      typeof this.deps.store.updateRsiState === "function"
+        ? await this.deps.store.updateRsiState(experimentId, computeNext)
+        : computeNext(state);
+    if (typeof this.deps.store.updateRsiState !== "function") {
+      await this.deps.store.putRsiState(state2, experimentId);
+    }
 
     // 岛间迁移（OpenEvolve migrate_programs：复制精英到相邻岛）。
     let migrated = 0;
@@ -511,10 +521,22 @@ export class RSILoop {
       schemaVersion: "evolution.rsi-run.v1alpha1",
     };
     await this.deps.store.putRsiRun(run);
-    // 记账本次 tick 的 LLM 调用次数（token 级用量暂由宿主暴露后补充，F-18）。
-    this.deps.budgetGuard?.record(0, 0);
+    // v2.5.2: 按真实字符估算 token 结算（修复 v2.4.2 record(0, 0) 永不扣 USD 的缺陷）
+    const estIn = Math.ceil(proposalChars * 0.7 / 4);
+    const estOut = Math.ceil(proposalChars * 0.3 / 4);
+    if (persistentGate) {
+      await persistentGate.commitUsage({ inputTokens: estIn, outputTokens: estOut });
+      committedBudget = true;
+    } else {
+      this.deps.budgetGuard?.record(estIn, estOut);
+    }
 
     return { run, variants: archived, stagnated };
+    } finally {
+      if (persistentGate && !committedBudget) {
+        await persistentGate.release();
+      }
+    }
   }
 
   /** 父代 skill 快照：直接用 parent.payload（修复 v2.2 用在线覆盖版的漂移）。 */
@@ -655,7 +677,7 @@ export class RSILoop {
     if (!check.ok) throw new Error(`invalid proposal: ${check.reason}`);
 
     // 物化：diff → 基于父代/在线版本应用 SEARCH/REPLACE，得到完整候选内容。
-    const materialized = await this.materializeProposal(proposal, parent);
+    const materialized = await this.materializeProposal(proposal, parent, experimentId);
 
     // 提案证据门禁：若提案声明了 evidenceRefs，必须过 sha256 硬校验。
     if (proposal.evidenceRefs && proposal.evidenceRefs.length > 0 && workspaceRoot) {
@@ -685,7 +707,7 @@ export class RSILoop {
       }
     }
 
-    const evidence = await this.benchmarkEvidence();
+    const evidence = await this.benchmarkEvidence(experimentId);
     const input: EvaluateInput = {
       kind: proposal.kind,
       target: proposal.target,
@@ -757,7 +779,7 @@ export class RSILoop {
       generation: (parent?.generation ?? 0) + 1,
       source: "rsi-loop",
       evidenceRefs: proposal.evidenceRefs?.length ? proposal.evidenceRefs : evidence,
-      ...(this.deps.experimentId ? { experimentId: this.deps.experimentId } : {}),
+      ...(experimentId ? { experimentId } : {}),
       ...(inspirations.length > 0 ? { inspirationIds: inspirations.map((v) => v.variantId) } : {}),
     });
 
@@ -780,13 +802,17 @@ export class RSILoop {
   private async materializeProposal(
     proposal: RsiProposal,
     parent: EvolutionVariant | null,
+    experimentId?: string,
   ): Promise<string> {
     if (proposal.changeType !== "diff") return proposal.change;
     let base: string | null = null;
     if (parent && parent.kind === proposal.kind && parent.target === proposal.target) {
       base = parent.payload;
     } else if (proposal.kind === "skill") {
-      const skills = await this.deps.store.listSkills({ limit: 0 });
+      const skills = await this.deps.store.listSkills({
+        limit: 0,
+        ...(experimentId ? { experimentId } : {}),
+      });
       base = skills.find((s) => s.name === proposal.target)?.content ?? null;
     }
     if (base === null) {
@@ -850,6 +876,7 @@ export class RSILoop {
         description,
         source: "rsi-loop:applied",
         evalStatus: "pending-eval",
+        experimentId: variant.experimentId,
       });
       const ok = this.deps.onApplySkill
         ? await this.deps.onApplySkill(
@@ -943,6 +970,7 @@ export class RSILoop {
       ...(variant.descriptionBefore !== undefined ? { description: variant.descriptionBefore } : {}),
       source: "rsi-loop:rollback",
       evalStatus: "verified",
+      experimentId: variant.experimentId,
     });
     const ok = this.deps.onApplySkill
       ? await this.deps.onApplySkill(
@@ -976,8 +1004,8 @@ export class RSILoop {
   }
 
   /** 评测任务文件的证据引用（path + sha256）。 */
-  private async benchmarkEvidence(): Promise<EvidenceRef[]> {
-    const file = this.evalTasksPath(undefined);
+  private async benchmarkEvidence(experimentId?: string): Promise<EvidenceRef[]> {
+    const file = this.evalTasksPath(undefined, experimentId);
     try {
       const content = await readFile(file, "utf-8");
       const sha256 = "sha256:" + createHash("sha256").update(content).digest("hex");

@@ -58,13 +58,10 @@ import { SkillRegistry } from "./skill-registry.js";
 import {
   buildProbeTasks,
   dedupeTasks,
-  defaultEvalTasksPath,
   evaluateSkillAgainstTasks,
   evaluateSkillWithJudge,
   interleaveTasks,
-  loadEvalTasksIfExists,
   loadScopedEvalTasks,
-  scopedEvalTasksPath,
   type EvalTask,
 } from "./g2-provider.js";
 import { judgeSkillUsefulness, type JudgeSeam } from "./g2-llm-judge.js";
@@ -80,7 +77,8 @@ import { CascadeEvaluator } from "./rsi/evaluator.js";
 import { SandboxRunner } from "./rsi/sandbox.js";
 import { WorkspaceExecutor } from "./rsi/executor.js";
 import { assertRsiStoreSupported } from "./rsi/state-scope.js";
-import { DailyBudgetGuard } from "./cost.js";
+import { PersistentBudgetGuard, estimateTextTokens } from "./rsi/budget-ledger.js";
+import { guardAutonomousLlmCall } from "./v250-wiring.js";
 
 export const name = "self-evolution";
 
@@ -396,8 +394,8 @@ export function apply(
         })
   ) as unknown as EvolutionStore;
 
-  // v2.4.2 F-18：进程级每日 LLM 预算熔断（反射 + RSI tick 共用）。
-  const budgetGuard = new DailyBudgetGuard({
+  // v2.5.2：跨进程持久化 + 原子预留每日 LLM 预算硬熔断（重启不归零、损坏 Fail-Closed）。
+  const persistentBudgetGuard = new PersistentBudgetGuard(config.storageRoot, {
     dailyBudgetUsd: config.dailyBudgetUsd,
     dailyMaxCalls: config.dailyMaxCalls,
   });
@@ -736,7 +734,7 @@ export function apply(
       },
       ...(rsiSubagents ? { subagents: rsiSubagents } : {}),
       ...(rsiExecutor ? { codeEval: { run: (input: Parameters<WorkspaceExecutor["run"]>[0]) => rsiExecutor.run(input) } } : {}),
-      budgetGuard,
+      persistentBudgetGuard,
       signal: rsiController.signal,
       judgeFactory: (agent) =>
         agent && rsiSubagents
@@ -1145,37 +1143,47 @@ export function apply(
       }
 
       if (activeReflectionBySession.has(key)) return;
-      // v2.4.2 F-18：每日 LLM 预算硬熔断——预算耗尽后不再发起反思调用。
-      const reflectionBudget = budgetGuard.check();
-      if (!reflectionBudget.allowed) {
-        ctx.logger.warn(
-          `[self-evolution] reflection skipped: ${reflectionBudget.reason ?? "daily LLM budget exhausted"}`,
-        );
-        return;
-      }
       const reflector = reflectors.get(key) ?? createReflector();
       putCapped(reflectors, key, reflector);
       const controller = new AbortController();
       reflectionControllers.add(controller);
       let reflectionInputTokens = 0;
-      const operation = reflector.onTurn({
-        subagents,
-        parent: agent,
-        signal: controller.signal,
-        experimentId: workspaceExperimentId(agent),
-        // v0.4.2 惰性：只在反思触发的轮次构建 transcript（默认 10 轮一次）。
-        transcript: () => {
-          const transcript = recentTranscript(session, config.reflectEvery);
-          // 保守估算输入 token（4 字符/token），用于每日 USD 预算熔断。
-          reflectionInputTokens = Math.ceil(transcript.length / 4);
-          return transcript;
-        },
-      });
+      // v2.5.2：反思走跨进程原子预留（tryReserve → commitUsage / release），并采用 CJK 感知 token 估算
+      const operation = (async (): Promise<boolean> => {
+        const gate = await guardAutonomousLlmCall(persistentBudgetGuard, "reflector", 0.002);
+        if (!gate.check.allowed) {
+          ctx.logger.warn(
+            `[self-evolution] reflection skipped: ${gate.check.reason ?? "daily LLM budget exhausted"}`,
+          );
+          return false;
+        }
+        try {
+          const didReflect = await reflector.onTurn({
+            subagents,
+            parent: agent,
+            signal: controller.signal,
+            experimentId: workspaceExperimentId(agent),
+            // v0.4.2 惰性：只在反思触发的轮次构建 transcript（默认 10 轮一次）。
+            transcript: () => {
+              const transcript = recentTranscript(session, config.reflectEvery);
+              reflectionInputTokens = estimateTextTokens(transcript);
+              return transcript;
+            },
+          });
+          if (didReflect) {
+            await gate.commitUsage({ inputTokens: reflectionInputTokens, outputTokens: 1024 });
+          } else {
+            await gate.release();
+          }
+          return didReflect;
+        } catch (err) {
+          await gate.release();
+          throw err;
+        }
+      })();
       reflectionOperations.add(operation);
       putCapped(activeReflectionBySession, key, operation);
-      void operation.then((didReflect) => {
-        if (didReflect) budgetGuard.record(reflectionInputTokens, 1024);
-      }).catch((err) => {
+      void operation.catch((err) => {
         // eslint-disable-next-line no-console
         console.warn(`[self-evolution] onTurn failed: ${(err as Error).message}`);
       }).finally(() => {
@@ -1429,12 +1437,9 @@ function enqueueG2Eval(
           // 文件任务：per-scope 优先；全局文件只用于 default scope——它
           // 的内容是元问题（关于自进化系统自身），对域 skill 是跨域噪声
           // （v0.2.1：此前领域 skill 被判大面积回归的主因之一）。
-          const [scopedTasks, globalTasks] = await Promise.all([
-            loadEvalTasksIfExists(scopedEvalTasksPath(config.storageRoot, scopeId)),
-            scopeId === config.defaultExperimentId
-              ? loadEvalTasksIfExists(defaultEvalTasksPath(config.storageRoot))
-              : Promise.resolve([]),
-          ]);
+          // v2.5.2: 统一走 loadScopedEvalTasks（修复 Windows 冒号 scope 路径在 G2 评测中失效）
+          const scopedTasks = await loadScopedEvalTasks(config.storageRoot, scopeId);
+          const globalTasks: EvalTask[] = [];
           provider = async (sid) => {
             const [facts, skillsAll] = await Promise.all([
               store.listFacts({ limit: 0 }),

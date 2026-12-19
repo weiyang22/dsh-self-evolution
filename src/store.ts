@@ -1153,9 +1153,13 @@ export class EvolutionStore {
       source?: string;
       /** 写回后重置为 pending-eval 以触发 G2 复评；回滚时恢复 verified。 */
       evalStatus?: SkillEvalStatus;
+      experimentId?: string;
     },
   ): Promise<EvolutionSkill> {
-    const all = await this.listSkills({ limit: 0 });
+    const all = await this.listSkills({
+      limit: 0,
+      ...(next.experimentId ? { experimentId: next.experimentId } : {}),
+    });
     const target = all.find((s) => s.name === name);
     if (!target) throw new Error(`skill not found for rsi apply: ${name}`);
     const updated = await this.touchSkill({
@@ -1193,6 +1197,14 @@ export class EvolutionStore {
 
   async putRsiState(state: RsiLoopState, experimentId?: string): Promise<void> {
     await this.rsiStateStore.put(state, experimentId);
+  }
+
+  /** v2.5.2: 跨进程文件锁保护的原子读改写，彻底消除多进程并发丢 tick。 */
+  async updateRsiState(
+    experimentId: string | undefined,
+    updater: (current: RsiLoopState) => Promise<RsiLoopState> | RsiLoopState,
+  ): Promise<RsiLoopState> {
+    return this.rsiStateStore.update(experimentId, updater);
   }
 
   /**

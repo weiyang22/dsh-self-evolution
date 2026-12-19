@@ -11,3 +11,7 @@ lib/
 # Local env / data (the plugin's own storage must never ship with the repo)
 *.local
 evolution/
+
+# Upgrade package artifacts
+*.zip
+dsh-self-evolution-v2.5.2-final/

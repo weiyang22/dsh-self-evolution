@@ -263,6 +263,10 @@ export class SqliteStore {
       mkdirSync(path.dirname(file), { recursive: true });
     }
     this.db = new (databaseSyncCtor())(isMemory ? ":memory:" : file);
+    if (!isMemory) {
+      // v2.5.2: 启用 WAL + busy_timeout，消除多宿主（DSH/Codex/Antigravity）共享 evolution.db 写冲突
+      this.db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
+    }
     this.createSchema();
   }
 
@@ -1052,10 +1056,11 @@ export class SqliteStore {
       description?: string;
       source?: string;
       evalStatus?: SkillEvalStatus;
+      experimentId?: string;
     },
   ): Promise<EvolutionSkill> {
     return this.withTransaction(() => {
-      const rows = this.selectPayloads("skills", "created_at");
+      const rows = this.selectPayloads("skills", "created_at", next.experimentId);
       const target = rows
         .map((row) => JSON.parse(row.payload) as EvolutionSkill)
         .find((skill) => skill.name === name);
@@ -1110,6 +1115,32 @@ export class SqliteStore {
         "INSERT OR REPLACE INTO rsi_state (experiment_id, updated_at, payload) VALUES (?, ?, ?)",
       )
       .run(experimentId, new Date().toISOString(), stableStringify(state));
+  }
+
+  /** v2.5.2: BEGIN IMMEDIATE 原子读改写，彻底消除多进程并发丢 tick（BUG-C1）。 */
+  async updateRsiState(
+    experimentId: string | undefined,
+    updater: (current: RsiLoopState) => RsiLoopState,
+  ): Promise<RsiLoopState> {
+    const scope = experimentId?.trim() || DEFAULT_EXPERIMENT_ID;
+    return this.withTransaction(() => {
+      const row = this.db
+        .prepare("SELECT payload FROM rsi_state WHERE experiment_id = ?")
+        .get(scope) as { payload: string } | undefined;
+      const cur: RsiLoopState = {
+        generation: 0,
+        totalTicks: 0,
+        elites: {},
+        ...(row ? (JSON.parse(row.payload) as RsiLoopState) : {}),
+      };
+      const next = updater(cur);
+      this.db
+        .prepare(
+          "INSERT OR REPLACE INTO rsi_state (experiment_id, updated_at, payload) VALUES (?, ?, ?)",
+        )
+        .run(scope, new Date().toISOString(), stableStringify(next));
+      return next;
+    });
   }
 
   async putRsiLedger(entry: {
@@ -1226,7 +1257,8 @@ export class SqliteStore {
    * commits atomically: either both land, or neither does.
    */
   private withTransaction<T>(fn: () => T): T {
-    this.db.exec("BEGIN");
+    // v2.5.2: BEGIN IMMEDIATE 在事务起点即获取 RESERVED 写锁，避免并发读写升级死锁
+    this.db.exec("BEGIN IMMEDIATE");
     try {
       const result = fn();
       this.db.exec("COMMIT");

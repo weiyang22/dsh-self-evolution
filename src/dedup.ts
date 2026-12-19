@@ -1,12 +1,9 @@
 /**
- * 事实去重（v0.3 + v2.4.2 条件从句感知的极性冲突防护）。
- *
- * v2.4.2 修复：旧实现用全局 NEGATION_RE 判定整句极性，导致含否定条件的互补规则
- * （如「如果缓存未就绪，则回退 DB」vs「如果缓存已就绪，则读缓存」）被误判为极性冲突
- * 并自动 supersedes。现在剥离前置条件从句后再检查主句否定极性。
+ * 事实去重（v2.5.2：委托条件感知 + 净极性奇偶性冲突分析器，保留 stripConditionalClause 兼容导出）。
  */
 import type { EvolutionFact } from "./types.js";
 import { tokenize } from "./recall.js";
+import { analyzePolarityConflict } from "./dedup-polarity.js";
 
 export interface DedupCandidate {
   subject: string;
@@ -20,10 +17,6 @@ export interface DedupResult {
   polarityConflict?: boolean;
 }
 
-const NEGATION_RE =
-  /(不需要|不应|不必|无需|(?<!要)不要|不能|禁止|不可|不得|\b(?:never|not|don't|do not|must not|should not|cannot|can't|avoid|forbid)\b)/i;
-
-/** 剥离前置条件从句（如 `if ... ,` / `when ... ,` / `如果...，` / `当...，`），只对主结论做极性判断。 */
 export function stripConditionalClause(statement: string): string {
   const trimmed = statement.trim();
   const zhCond = /^(?:如果|若|当|倘若|一旦)[^，,;；。！？!?]{1,60}[，,;；]\s*/;
@@ -35,10 +28,6 @@ export function stripConditionalClause(statement: string): string {
     return trimmed.replace(enCond, "");
   }
   return trimmed;
-}
-
-function hasNegation(statement: string): boolean {
-  return NEGATION_RE.test(stripConditionalClause(statement));
 }
 
 function factTokens(text: string): Set<string> {
@@ -85,10 +74,14 @@ export function findDuplicate(
     if (!best || sim > best.sim) best = { fact, sim };
   }
 
-  if (best === undefined) return { duplicate: false };
+  if (best === undefined) return { duplicate: false, polarityConflict: false };
 
-  const polarityConflict =
-    hasNegation(candidate.statement) !== hasNegation(best.fact.statement);
+  const analysis = analyzePolarityConflict(best.fact.statement, candidate.statement);
+  if (analysis.complementaryConditional) {
+    return { duplicate: false, polarityConflict: analysis.polarityConflict };
+  }
+
+  const polarityConflict = analysis.polarityConflict;
 
   if (best.sim >= threshold) {
     return {
@@ -108,5 +101,5 @@ export function findDuplicate(
     };
   }
 
-  return { duplicate: false };
+  return { duplicate: false, polarityConflict };
 }
