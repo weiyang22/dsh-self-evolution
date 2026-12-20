@@ -44,10 +44,10 @@
 ## 落地验证与补丁（2026-12-20，本机）
 
 `pnpm check`（源码 + 测试双 TS 类型检查、全量 Vitest、构建）与 R30 覆盖验收命令全部通过：
-**44 个测试文件 / 397 项用例 0 失败**，`tsc -p tsconfig.test.json --listFilesOnly` 覆盖
-**43 个 `tests/*.test.ts`（0 error）**。
+**45 个测试文件 / 400 项用例 0 失败**，`tsc -p tsconfig.test.json --listFilesOnly` 覆盖
+**45 个 `tests/*.test.ts`（0 error）**。
 
-落地过程中定位并修复 2 项升级包内部自相矛盾的缺陷（源码与随包测试/既有契约不一致）：
+落地过程中定位并修复 3 项缺陷（其中 2 项为升级包内部自相矛盾，1 项为并发互斥失效）：
 
 - **L0 整文件载荷误判（阻断 R21 可达性）**：`staticCheck` 用 `payload.length > 40`
   猜测「是不是整文件补丁」，把 39 字符的合法 Python 整文件判为
@@ -61,3 +61,10 @@
   误判为内容漂移。现拆出不可变内容指纹 `skillContentForHash()`（双后端同口径，含
   `putSkill` 初始指纹），历史落盘记录经 legacy 候选指纹校验并在读取时自动迁移。
   回归：`tests/content-hash-invariant.test.ts`（文件后端 utility / evalStatus / 迁移）。
+- **文件锁陈旧回收竞态（R04 互斥失效）**：`withFileLock` 判定「锁已陈旧」后直接
+  `unlink`，但 20 路并发下等待者会在 `stat/readLockOwner → unlink` 的窗口里把另一个
+  等待者**刚创建并已进入临界区**的锁删掉，实测约 25%（12 次跑 3 次失败）出现 RSI
+  tick 丢失（19/20）。现改为：① 回收前以 `{ ino, mtimeMs }` 复核身份（inode 被重建
+  或 mtime 被心跳续租即放弃回收）；② 获取成功后立即复核 token，锁若已被并发删除则重试
+  而绝不进入临界区；③ 同主机存活 pid 的锁永不被抢占。压测 20/20、40 路并发临界区
+  40/40 零丢失。回归：`tests/file-lock-reclaim.test.ts`。

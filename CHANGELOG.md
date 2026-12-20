@@ -42,9 +42,9 @@
   清零全部 30 条测试 TS 诊断（R30）。
 
 ### 落地说明
-- 本机验收：`pnpm check` 通过（44 个测试文件 / 397 项用例 0 失败；测试类型检查覆盖
-  43 个 `tests/*.test.ts`），并修复升级包内 2 项自相矛盾缺陷（L0 短整文件误判、
-  contentHash 含遥测），详见 `CHANGELOG-v2.6.0.md` 末节与
+- 本机验收：`pnpm check` 通过（45 个测试文件 / 400 项用例 0 失败；测试类型检查覆盖
+  45 个 `tests/*.test.ts`），并修复升级包内 3 项缺陷（L0 短整文件误判、
+  contentHash 含遥测、文件锁陈旧回收 TOCTOU），详见 `CHANGELOG-v2.6.0.md` 末节与
   `tests/content-hash-invariant.test.ts`。升级 zip 落地后已删除。
 
 ## 2.5.2 (2026-12-20) · Final Consolidated Release：跨宿主 MCP 桥接 + 并发/预算/极性加固
