@@ -490,6 +490,25 @@ export class SqliteStore {
     return limit > 0 ? out.slice(0, limit) : out;
   }
 
+  /**
+   * v2.7.0 SQL 下推：按 evalStatus 直接在 SQLite 侧过滤，
+   * 避免启动期 tombstoned 对账等场景全表反序列化全部 skills。
+   */
+  async listSkillsByStatus(
+    status: SkillEvalStatus,
+    experimentId?: string,
+  ): Promise<EvolutionSkill[]> {
+    const sql =
+      experimentId !== undefined
+        ? "SELECT payload FROM skills WHERE experiment_id = ? AND COALESCE(json_extract(payload, '$.evalStatus'), 'verified') = ? ORDER BY created_at DESC"
+        : "SELECT payload FROM skills WHERE COALESCE(json_extract(payload, '$.evalStatus'), 'verified') = ? ORDER BY created_at DESC";
+    const stmt = this.prepareCached(sql);
+    const rows = (
+      experimentId !== undefined ? stmt.all(experimentId, status) : stmt.all(status)
+    ) as { payload: string }[];
+    return rows.map((row) => JSON.parse(row.payload) as EvolutionSkill);
+  }
+
   // ─── outcomes + utility ─────────────────────────────────────────────
 
   async putOutcome(input: {

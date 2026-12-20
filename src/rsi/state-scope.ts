@@ -7,6 +7,8 @@ import path from "node:path";
 import {
   PROPOSAL_STRATEGIES,
   ucb1Update,
+  updateContextualBandit,
+  type BanditContext,
   type BanditState,
   type ProposalStrategy,
 } from "./bandit.js";
@@ -50,12 +52,22 @@ export function updateBanditSafe(
   state: BanditState,
   strategy: ProposalStrategy | "fix" | string,
   reward: number,
+  options?: { discount?: number; context?: BanditContext },
 ): BanditState {
   if (!VALID_STRATEGIES.has(strategy)) {
     return state;
   }
   const safeReward = Number.isFinite(reward) ? Math.max(0, Math.min(1, reward)) : 0;
-  return ucb1Update(state, strategy, safeReward);
+  if (options?.context) {
+    return updateContextualBandit(
+      state,
+      strategy,
+      safeReward,
+      options.context,
+      options.discount ?? 0.92,
+    );
+  }
+  return ucb1Update(state, strategy, safeReward, options?.discount ?? 1);
 }
 
 function normalizeState(parsed: Partial<RsiLoopState>): RsiLoopState {

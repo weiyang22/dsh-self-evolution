@@ -44,7 +44,13 @@ import {
   loadScopedEvalTasks,
   type EvalTask,
 } from "./g2-provider.js";
-import { judgeSkillUsefulness, type JudgeSeam } from "./g2-llm-judge.js";
+import {
+  JudgeScoreCache,
+  judgeSkillUsefulnessWithUsage,
+  type JudgeSeam,
+  type SubagentTokenUsage,
+} from "./g2-llm-judge.js";
+import type { IEvolutionStore } from "./store-interface.js";
 import { ingestWorkspaceOutcomes, selectCreditedSkills } from "./outcomes.js";
 import { OpenAICompatibleEmbedder, type Embedder } from "./embedder.js";
 import { VectorIndex } from "./vector-index.js";
@@ -212,13 +218,18 @@ export const EVOLUTION_USAGE_GUIDANCE = [
   "A line ending `[STALE: evidence changed|missing]` means the cited file changed after the fact was recorded — re-read the file before relying on it, and correct the fact with evolution_record + supersedes_fact_id.",
 ].join("\n");
 
-/** R03：包装单次判分模型调用，逐次原子预留并按输入/输出估算结算。 */
+/** R03 + v2.7.0：包装单次判分模型调用，支持 LRU 缓存命中免扣费、逐次原子预留与真实 token usage 结算。 */
 function makeBudgetedJudge(
   seam: JudgeSeam,
   budgetGuard: PersistentBudgetGuard,
   source: "g2-judge" | "rsi-evaluator",
+  cache?: JudgeScoreCache,
 ): (query: string, guidance: string) => Promise<number | null> {
   return async (query: string, guidance: string): Promise<number | null> => {
+    if (cache) {
+      const cached = cache.get(query, guidance);
+      if (cached !== undefined) return cached;
+    }
     const inTokens = estimateTextTokens(query) + estimateTextTokens(guidance.slice(0, 2000)) + 96;
     const estCost = Math.max(0.0001, budgetGuard.estimateCostUsd(inTokens, 16));
     const gate = await guardAutonomousLlmCall(budgetGuard, source, estCost);
@@ -226,8 +237,11 @@ function makeBudgetedJudge(
       return null;
     }
     try {
-      const score = await judgeSkillUsefulness(seam, query, guidance);
-      await gate.commitUsage({ inputTokens: inTokens, outputTokens: 16 });
+      const { score, usage } = await judgeSkillUsefulnessWithUsage(seam, query, guidance);
+      await gate.commitUsage(
+        usage ?? { inputTokens: inTokens, outputTokens: 16 },
+      );
+      if (score !== null && cache) cache.set(query, guidance, score);
       return score;
     } catch (err) {
       await gate.commitUsage({ inputTokens: inTokens, outputTokens: 0 });
@@ -264,6 +278,7 @@ export function apply(
     dailyBudgetUsd: config.dailyBudgetUsd,
     dailyMaxCalls: config.dailyMaxCalls,
   });
+  const judgeScoreCache = new JudgeScoreCache(512);
 
   if (config.telemetry) {
     const tracesRoot =
@@ -531,7 +546,7 @@ export function apply(
         : {}),
       persistentBudgetGuard,
       signal: rsiController.signal,
-      // R03：判分调用接入 PersistentBudgetGuard
+      // R03 + v2.7.0：判分调用接入 PersistentBudgetGuard 与 JudgeScoreCache
       judgeFactory: (agent) =>
         agent && rsiSubagents
           ? makeBudgetedJudge(
@@ -542,6 +557,7 @@ export function apply(
               },
               persistentBudgetGuard,
               "rsi-evaluator",
+              judgeScoreCache,
             )
           : undefined,
       onApplySkill: async (skillName, _content, experimentId) => {
@@ -774,7 +790,7 @@ export function apply(
         } else {
           const vecOp = (async () => {
             const qv = await embedder.embed(seed);
-            const top = vectorIndex.searchWithVector(qv, 20);
+            const top = vectorIndex.searchWithVector(qv, 20, workspaceExperimentId(agent));
             putCapped(vectorTopBySession, key, {
               seed,
               boost: new Map(top.map((h) => [h.id, h.score])),
@@ -947,6 +963,7 @@ export function apply(
       const controller = new AbortController();
       reflectionControllers.add(controller);
       let reflectionInputTokens = 0;
+      let reflectionUsage: SubagentTokenUsage | null = null;
       let budgetGate: Awaited<ReturnType<typeof guardAutonomousLlmCall>> | undefined;
       const operation = (async (): Promise<boolean> => {
         try {
@@ -966,6 +983,9 @@ export function apply(
               budgetGate = gate;
               return true;
             },
+            onUsage: (u) => {
+              reflectionUsage = u;
+            },
             transcript: () => {
               const transcript = recentTranscript(session, config.reflectEvery);
               reflectionInputTokens = estimateTextTokens(transcript);
@@ -974,7 +994,9 @@ export function apply(
           });
           if (budgetGate) {
             if (didReflect) {
-              await budgetGate.commitUsage({ inputTokens: reflectionInputTokens, outputTokens: 1024 });
+              await budgetGate.commitUsage(
+                reflectionUsage ?? { inputTokens: reflectionInputTokens, outputTokens: 1024 },
+              );
             } else {
               await budgetGate.release();
             }
@@ -1114,7 +1136,12 @@ async function embedAllDocs(
   const jobs: Array<() => Promise<void>> = [
     ...facts.map((f) => async () => {
       try {
-        await vectorIndex.embedDoc(f.factId, `${f.subject} ${f.statement}`, f.contentHash);
+        await vectorIndex.embedDoc(
+          f.factId,
+          `${f.subject} ${f.statement}`,
+          f.contentHash,
+          f.experimentId,
+        );
       } catch (err) {
         // eslint-disable-next-line no-console
         console.warn(`[self-evolution] embed failed for fact ${f.factId}: ${(err as Error).message}`);
@@ -1126,6 +1153,7 @@ async function embedAllDocs(
           s.skillId,
           `${s.name} ${s.description} ${s.content}`,
           s.contentHash,
+          s.experimentId,
         );
       } catch (err) {
         // eslint-disable-next-line no-console
@@ -1147,20 +1175,20 @@ async function embedAllDocs(
 }
 
 /**
- * R17 P0 根治：
+ * R17 P0 根治 + v2.7.0 SQL 下推：
  * 启动对账绝不按技能名递归删除 `~/.dsh/skills/<name>/`！
- * 仅对 `tombstoned` 记录，委托 `SkillRegistry.retire` 调用 `removeManagedSkillMarkdown`：
- * 只有磁盘上存在 `.dsh-self-evolution-managed.json`、归属 `skillId` 与 `experimentId`
- * 严格匹配、且 `SKILL.md` 内容哈希未被用户改动时才删除单文件，用户手写技能与同级文件零风险。
+ * 优先调用 `store.listSkillsByStatus("tombstoned")` 下推过滤，仅对 `tombstoned` 记录
+ * 委托 `SkillRegistry.retire` 调用 `removeManagedSkillMarkdown` 安全删除托管单文件。
  */
 async function reconcileTombstonedSkillFiles(
-  store: EvolutionStore,
+  store: IEvolutionStore,
   skillsRoot: string,
 ): Promise<void> {
   const registry = new SkillRegistry();
-  const skills = await store.listSkills({ limit: 0 });
+  const skills = typeof store.listSkillsByStatus === "function"
+    ? await store.listSkillsByStatus("tombstoned")
+    : (await store.listSkills({ limit: 0 })).filter((s) => s.evalStatus === "tombstoned");
   for (const skill of skills) {
-    if (skill.evalStatus !== "tombstoned") continue;
     const removed = await registry.retire(
       skill.skillId,
       skill.name,

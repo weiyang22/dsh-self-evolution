@@ -1,22 +1,27 @@
 /**
- * MCP 跨宿主自然语言桥接 server（v2.6.0）：
+ * MCP 跨宿主自然语言桥接 server（v2.7.0）：
  *
- * 修复 R07 / R08 / R09：
- * 1. R08：拒绝未知或其他工作区的 `supersedes` ID，杜绝跨工作区事实隐藏；
- * 2. R07：与 DSH 严格共用活动事实集（visibleFacts）与显式更正跳过顺序；
- *    `evolution_recall_facts` 默认只返回可见活动事实（不含已遗忘与墓碑）；
- * 3. R09：绑定工作区模式下严格锁定当前工作区（显式传 `--all-workspaces` 才允许跨项目查询）；
- *    与 `src/scope.ts` 共享 `normalizeWorkspacePath` / `workspaceExperimentIdFromPath`。
+ * v2.6.0（R07 / R08 / R09）+ v2.7.0 完整闭环升级：
+ * 1. 基于 `store.getRevision()` 的进程内 BM25 索引缓存，revision 未变零重建；
+ * 2. `evolution_search` / `evolution_recall_facts` 接入 `computeFactStaleness` 证据新鲜度标注；
+ * 3. `evolution_metrics` 暴露 `budget-ledger.json` 真实当日消耗与剩余额度；
+ * 4. 补齐完整生命周期工具：`evolution_audit`（只读巡检）、`evolution_forget`（`--writable` 门禁）
+ *    与 `evolution_promote`（`--writable` 门禁，≥3 条同工作区有效事实晋升为 pending-eval 技能）。
  */
 import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { normalizeWorkspacePath, workspaceExperimentIdFromPath } from "./scope.js";
 import type { EvolutionStore } from "./store.js";
+import type { IEvolutionStore } from "./store-interface.js";
 import type { EvidenceRef } from "./types.js";
 import { EvidenceGateError, verifyEvidenceRefs } from "./evidence-gate.js";
+import { auditRef, type AuditSummary, type EvidenceAuditRow, type EvidenceVerdict } from "./evidence-audit.js";
 import { findDuplicate } from "./dedup.js";
-import { visibleFacts } from "./recall.js";
+import { Promoter, renderSkillMarkdown } from "./promoter.js";
+import { Recall, visibleFacts } from "./recall.js";
+import { computeFactStaleness } from "./staleness.js";
+import { PersistentBudgetGuard } from "./rsi/budget-ledger.js";
 import { buildScopedRsiStatusPayload } from "./v250-wiring.js";
 
 export type McpStorageBackend = "auto" | "file" | "sqlite";
@@ -33,11 +38,11 @@ export function buildMcpNaturalLanguageInstructions(writable: boolean): string {
     "## Self-Evolution Project Memory (Natural-Language Assistant)",
     "Use this shared project memory naturally without asking the user for tool names, record IDs, experiment IDs, evidence_refs, or SHA-256 hashes.",
     "Before answering project-specific architecture, convention, or debugging questions, call `evolution_search` to recall verified project rules and skills.",
-    "Use `evolution_rsi_status` or `evolution_archive_query` when the user asks about self-evolution progress, Pareto variants, or experiment lineage.",
+    "Use `evolution_rsi_status`, `evolution_archive_query`, or `evolution_audit` when the user asks about self-evolution progress, Pareto variants, or evidence health.",
   ];
   if (writable) {
     lines.push(
-      "When the user asks you to remember a project rule, bug fix, or convention, inspect the supporting workspace file first, compute the line-range or file SHA-256 hash, and persist it with `evolution_record` (G1 evidence gate is enforced automatically).",
+      "When the user asks you to remember a project rule, bug fix, or convention, inspect the supporting workspace file first, compute the line-range or file SHA-256 hash, and persist it with `evolution_record` (G1 evidence gate is enforced automatically). Use `evolution_forget` to retire obsolete facts and `evolution_promote` when >=3 consistent facts form a reusable skill.",
     );
   } else {
     lines.push(
@@ -69,19 +74,19 @@ export function detectMcpStorageBackend(
 
 export async function withFreshMcpStore<T>(
   options: { storageRoot: string; backend?: McpStorageBackend; requireAudit: boolean },
-  fn: (store: EvolutionStore, activeBackend: "file" | "sqlite") => Promise<T>,
+  fn: (store: IEvolutionStore, activeBackend: "file" | "sqlite") => Promise<T>,
 ): Promise<T> {
   const activeBackend = detectMcpStorageBackend(options.storageRoot, options.backend ?? "auto");
   if (activeBackend === "sqlite") {
     const { SqliteStore } = await import("./sqlite-store.js");
-    const dbPath = path.join(path.resolve(options.storageRoot), "evolution.db");
+    const dbPath = path.join(path.resolve(storageRootPath(options.storageRoot)), "evolution.db");
     const sqlite = new SqliteStore({
       root: dbPath,
       requireAudit: options.requireAudit,
     });
     await sqlite.init();
     try {
-      return await fn(sqlite as unknown as EvolutionStore, "sqlite");
+      return await fn(sqlite, "sqlite");
     } finally {
       sqlite.close();
     }
@@ -93,6 +98,46 @@ export async function withFreshMcpStore<T>(
   });
   await store.init();
   return fn(store, "file");
+}
+
+function storageRootPath(storageRoot: string): string {
+  return path.resolve(storageRoot);
+}
+
+/** v2.7.0：基于 store.getRevision() 的轻量 BM25 缓存，避免高频检索每次全量重建索引。 */
+interface CachedRecallEntry {
+  revision: string;
+  recall: Recall;
+}
+const mcpRecallCache = new Map<string, CachedRecallEntry>();
+
+export async function getCachedMcpRecall(
+  store: IEvolutionStore,
+  cacheKey: string,
+  experimentId?: string,
+): Promise<{ recall: Recall; cacheHit: boolean; revision: string }> {
+  const revision = await store.getRevision();
+  const cached = mcpRecallCache.get(cacheKey);
+  if (cached && cached.revision === revision) {
+    return { recall: cached.recall, cacheHit: true, revision };
+  }
+  const recall = new Recall();
+  const [facts, skills] = await Promise.all([
+    store.listFacts({ limit: 0, ...(experimentId ? { experimentId } : {}) }),
+    store.listSkills({ limit: 0, ...(experimentId ? { experimentId } : {}) }),
+  ]);
+  recall.index(facts, skills);
+  recall.setSyncedRevision(revision);
+  mcpRecallCache.set(cacheKey, { revision, recall });
+  if (mcpRecallCache.size > 32) {
+    const oldest = mcpRecallCache.keys().next().value;
+    if (oldest !== undefined) mcpRecallCache.delete(oldest);
+  }
+  return { recall, cacheHit: false, revision };
+}
+
+export function _clearMcpRecallCacheForTest(): void {
+  mcpRecallCache.clear();
 }
 
 export interface McpRecordFactInput {
@@ -111,6 +156,32 @@ export interface McpRecordFactResult {
   factId?: string;
   existingFactId?: string;
   supersedes?: string[];
+  reason?: string;
+}
+
+export interface McpForgetFactResult {
+  status: "forgotten" | "rejected";
+  backend: "file" | "sqlite";
+  experimentId: string;
+  factId: string;
+  tombstoneFactId?: string;
+  reason?: string;
+}
+
+export interface McpPromoteSkillInput {
+  name: string;
+  description: string;
+  content?: string;
+  sourceFactIds: string[];
+}
+
+export interface McpPromoteSkillResult {
+  status: "promoted" | "rejected";
+  backend: "file" | "sqlite";
+  experimentId: string;
+  skillId?: string;
+  name?: string;
+  evalStatus?: string;
   reason?: string;
 }
 
@@ -257,6 +328,133 @@ export async function recordFactViaMcpGate(
   );
 }
 
+/** v2.7.0：跨宿主受控遗忘原语（严格绑定当前工作区，写入墓碑取代记录并落审计）。 */
+export async function forgetFactViaMcpGate(
+  options: {
+    storageRoot: string;
+    backend?: McpStorageBackend;
+    workspaceCwd: string;
+    defaultExperimentId: string;
+  },
+  input: { factId: string; reason?: string },
+): Promise<McpForgetFactResult> {
+  const workspaceRoot = normalizeWorkspacePath(options.workspaceCwd);
+  const expId = options.defaultExperimentId;
+  const factId = input.factId.trim();
+
+  return withFreshMcpStore(
+    { storageRoot: options.storageRoot, backend: options.backend, requireAudit: true },
+    async (store, backend) => {
+      const target = await store.getFact(factId);
+      if (!target || (target.experimentId ?? "default") !== expId) {
+        return {
+          status: "rejected",
+          backend,
+          experimentId: expId,
+          factId,
+          reason: `fact "${factId}" not found in workspace "${expId}"`,
+        };
+      }
+      const tombstone = await store.putFact({
+        subject: `forgotten:${target.subject}`,
+        statement: input.reason?.trim()
+          ? `Forgotten via MCP: ${input.reason.trim()}`
+          : "Forgotten via MCP",
+        tags: ["forgotten"],
+        evidenceRefs: target.evidenceRefs,
+        supersedes: [target.factId],
+        source: `agent:${workspaceRoot}`,
+        sourceUri: "mcp://dsh-self-evolution/evolution_forget",
+        experimentId: expId,
+      });
+      return {
+        status: "forgotten",
+        backend,
+        experimentId: expId,
+        factId: target.factId,
+        tombstoneFactId: tombstone.factId,
+      };
+    },
+  );
+}
+
+/** v2.7.0：跨宿主受控技能晋升原语（要求 >=3 条同工作区有效事实，写入 pending-eval 技能）。 */
+export async function promoteSkillViaMcpGate(
+  options: {
+    storageRoot: string;
+    backend?: McpStorageBackend;
+    workspaceCwd: string;
+    defaultExperimentId: string;
+  },
+  input: McpPromoteSkillInput,
+): Promise<McpPromoteSkillResult> {
+  const workspaceRoot = normalizeWorkspacePath(options.workspaceCwd);
+  const expId = options.defaultExperimentId;
+  const uniqueIds = [...new Set(input.sourceFactIds.map((id) => id.trim()).filter(Boolean))];
+
+  return withFreshMcpStore(
+    { storageRoot: options.storageRoot, backend: options.backend, requireAudit: true },
+    async (store, backend) => {
+      if (uniqueIds.length < 3) {
+        return {
+          status: "rejected",
+          backend,
+          experimentId: expId,
+          reason: `skill promotion requires at least 3 distinct active facts (got ${uniqueIds.length})`,
+        };
+      }
+      const allFacts = visibleFacts(await store.listFacts({ limit: 0, experimentId: expId }));
+      const byId = new Map(allFacts.map((f) => [f.factId, f]));
+      const chosen = uniqueIds.map((id) => byId.get(id)).filter((f): f is NonNullable<typeof f> => Boolean(f));
+      if (chosen.length !== uniqueIds.length) {
+        const missing = uniqueIds.filter((id) => !byId.has(id));
+        return {
+          status: "rejected",
+          backend,
+          experimentId: expId,
+          reason: `source facts not found or inactive in workspace "${expId}": ${missing.join(", ")}`,
+        };
+      }
+
+      const evidenceRefs = chosen.flatMap((f) => f.evidenceRefs);
+      const promoter = new Promoter();
+      const body = input.content?.trim() || promoter.draftStrategyTemplate(chosen).content;
+      const rendered = body.trimStart().startsWith("---")
+        ? body
+        : renderSkillMarkdown({
+            name: input.name.trim(),
+            description: input.description.trim(),
+            content: body,
+            invocation: { modelInvocable: true, userInvocable: false },
+            sourceFactIds: uniqueIds,
+            evidenceRefs,
+          });
+
+      const skill = await store.putSkill({
+        name: input.name.trim(),
+        description: input.description.trim(),
+        content: rendered,
+        invocation: { modelInvocable: true, userInvocable: false },
+        sourceFactIds: uniqueIds,
+        evidenceRefs,
+        source: `agent:${workspaceRoot}`,
+        sourceUri: "mcp://dsh-self-evolution/evolution_promote",
+        experimentId: expId,
+        evalStatus: "pending-eval",
+      });
+
+      return {
+        status: "promoted",
+        backend,
+        experimentId: expId,
+        skillId: skill.skillId,
+        name: skill.name,
+        evalStatus: skill.evalStatus ?? "pending-eval",
+      };
+    },
+  );
+}
+
 function dshMainPackageJson(): string {
   const fromEnv = process.env.DSH_MAIN_PACKAGE_JSON;
   if (fromEnv && existsSync(fromEnv)) return fromEnv;
@@ -347,7 +545,6 @@ async function loadSdk(): Promise<{
 
 export async function runEvolutionMcpServer(options: McpServerOptions): Promise<void> {
   const { McpServer, StdioServerTransport, z } = await loadSdk();
-  const { Recall } = await import("./recall.js");
   const { computeMetrics } = await import("./metrics.js");
   const { isSkillVisible } = await import("./g2-eval.js");
 
@@ -366,7 +563,7 @@ export async function runEvolutionMcpServer(options: McpServerOptions): Promise<
   await withFreshMcpStore({ storageRoot, backend, requireAudit: false }, async () => undefined);
 
   const server = new McpServer(
-    { name: "dsh-self-evolution", version: "2.6.0" },
+    { name: "dsh-self-evolution", version: "2.7.0" },
     {
       capabilities: { tools: { listChanged: true } },
       instructions: buildMcpNaturalLanguageInstructions(writable && Boolean(resolvedCwd)),
@@ -378,7 +575,7 @@ export async function runEvolutionMcpServer(options: McpServerOptions): Promise<
     {
       title: "Evolution Search",
       description:
-        "Search project memory (verified facts & skills) by BM25 (CJK-aware). Strictly scoped to the bound workspace.",
+        "Search project memory (verified facts & skills) by BM25 (CJK-aware) with revision-aware caching and staleness annotations. Strictly scoped to the bound workspace.",
       inputSchema: {
         query: z.string().describe("Free-text query"),
         experimentId: z
@@ -390,21 +587,32 @@ export async function runEvolutionMcpServer(options: McpServerOptions): Promise<
       },
     },
     async (args) =>
-      withFreshMcpStore({ storageRoot, backend, requireAudit: false }, async (store) => {
+      withFreshMcpStore({ storageRoot, backend, requireAudit: false }, async (store, activeBackend) => {
         const expId = effectiveExpId(args.experimentId);
-        const recall = new Recall();
-        const [facts, skills] = await Promise.all([
-          store.listFacts({ limit: 0, experimentId: expId }),
-          store.listSkills({ limit: 0, experimentId: expId }),
-        ]);
-        recall.index(facts, skills);
+        const cacheKey = `${storageRoot}|${activeBackend}|${expId ?? "*"}`;
+        const { recall } = await getCachedMcpRecall(store, cacheKey, expId);
         const hits = recall.search({
           query: String(args.query ?? ""),
           scope: (args.scope ?? "all") as "facts" | "skills" | "all",
           limit: Number(args.limit ?? 5),
         });
         hits.skills = hits.skills.filter((h) => isSkillVisible(h.record.evalStatus));
-        return { content: [{ type: "text", text: JSON.stringify(hits, null, 2) }] };
+        const staleMemo = new Map();
+        const factsWithStaleness = await Promise.all(
+          hits.facts.map(async (h) => {
+            if (!resolvedCwd) return h;
+            const stale = await computeFactStaleness(h.record, staleMemo).catch(() => null);
+            return stale ? { ...h, staleness: stale.status } : h;
+          }),
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({ facts: factsWithStaleness, skills: hits.skills }, null, 2),
+            },
+          ],
+        };
       }),
   );
 
@@ -446,29 +654,74 @@ export async function runEvolutionMcpServer(options: McpServerOptions): Promise<
   );
 
   server.registerTool(
+    "evolution_audit",
+    {
+      title: "Evolution Evidence Audit",
+      description:
+        "Audit active workspace facts against live source files to identify valid, stale, or missing evidence references.",
+      inputSchema: {
+        experimentId: z.string().optional(),
+      },
+    },
+    async (args) =>
+      withFreshMcpStore({ storageRoot, backend, requireAudit: false }, async (store) => {
+        const expId = effectiveExpId(args.experimentId);
+        const activeFacts = visibleFacts(await store.listFacts({ limit: 0, experimentId: expId }));
+        const baseDir = resolvedCwd;
+        const rows: EvidenceAuditRow[] = [];
+        const summary: AuditSummary = {
+          total: activeFacts.length,
+          valid: 0,
+          stale: 0,
+          unverified: 0,
+          staleFactIds: [],
+        };
+        for (const fact of activeFacts) {
+          const refResults: Array<{ path: string; ok: boolean; reason?: string }> = [];
+          let allOk = true;
+          for (const ref of fact.evidenceRefs ?? []) {
+            const r = await auditRef(ref, baseDir);
+            refResults.push({ path: ref.path, ok: r.ok, reason: r.reason });
+            if (!r.ok) allOk = false;
+          }
+          const verdict: EvidenceVerdict = !baseDir ? "unverified" : allOk ? "valid" : "stale";
+          if (verdict === "valid") summary.valid += 1;
+          else if (verdict === "stale") {
+            summary.stale += 1;
+            summary.staleFactIds.push(fact.factId);
+          } else summary.unverified += 1;
+          rows.push({
+            factId: fact.factId,
+            experimentId: fact.experimentId ?? "default",
+            verdict,
+            refs: refResults,
+            subject: fact.subject,
+          });
+        }
+        return { content: [{ type: "text", text: JSON.stringify({ rows, summary }, null, 2) }] };
+      }),
+  );
+
+  server.registerTool(
     "evolution_metrics",
     {
       title: "Evolution Metrics",
-      description: "Compute M1-M6 health & isolation metrics for the bound workspace.",
+      description:
+        "Compute M1-M6 health & isolation metrics plus live daily budget-ledger usage for the bound workspace.",
       inputSchema: { experimentId: z.string().optional() },
     },
     async (args) =>
       withFreshMcpStore({ storageRoot, backend, requireAudit: false }, async (store) => {
         const expId = effectiveExpId(args.experimentId);
-        const [facts, skills, audit] = await Promise.all([
+        const [facts, skills, audit, budgetStatus] = await Promise.all([
           store.listFacts({ limit: 0, experimentId: expId }),
           store.listSkills({ limit: 0, experimentId: expId }),
           store.listAudit({ limit: 0, ...(expId ? { experimentId: expId } : {}) }),
+          new PersistentBudgetGuard(storageRoot).check(0),
         ]);
         const wsAudit = expId ? audit.filter((a) => a.experimentId === expId) : audit;
-        const { estimateDailyLlmCost, DEFAULT_PRICES } = await import("./cost.js");
-        const cost = estimateDailyLlmCost({
-          turnsPerDay: 50,
-          turnInterval: 10,
-          inputTokensPerReflection: 1500,
-          outputTokensPerReflection: 400,
-          ...DEFAULT_PRICES,
-        });
+        const actualCalls = budgetStatus.snapshot.calls;
+        const actualSpent = budgetStatus.snapshot.spentUsd;
         const ms = computeMetrics({
           facts,
           skills,
@@ -480,12 +733,36 @@ export async function runEvolutionMcpServer(options: McpServerOptions): Promise<
           })),
           expectedExperimentId: expId,
           costInput: {
-            llmCalls: cost.reflectionsPerDay,
-            estCostPerCall: cost.dailyCost / Math.max(1, cost.reflectionsPerDay),
+            llmCalls: actualCalls,
+            estCostPerCall: actualCalls > 0 ? actualSpent / actualCalls : 0,
             days: 1,
           },
         });
-        return { content: [{ type: "text", text: JSON.stringify(ms, null, 2) }] };
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  ...ms,
+                  budgetLedger: {
+                    utcDate: budgetStatus.snapshot.utcDate,
+                    allowed: budgetStatus.allowed,
+                    calls: actualCalls,
+                    spentUsd: actualSpent,
+                    inputTokens: budgetStatus.snapshot.inputTokens,
+                    outputTokens: budgetStatus.snapshot.outputTokens,
+                    remainingUsd: budgetStatus.remainingUsd,
+                    remainingCalls: budgetStatus.remainingCalls,
+                    bySource: budgetStatus.snapshot.bySource,
+                  },
+                },
+                null,
+                2,
+              ),
+            },
+          ],
+        };
       }),
   );
 
@@ -494,7 +771,7 @@ export async function runEvolutionMcpServer(options: McpServerOptions): Promise<
     {
       title: "Evolution Recall Facts",
       description:
-        "List active, evidence-backed facts (excluding forgotten/superseded records) for the bound workspace.",
+        "List active, evidence-backed facts (excluding forgotten/superseded records) with staleness status for the bound workspace.",
       inputSchema: {
         experimentId: z.string().optional(),
         subjectPrefix: z.string().optional(),
@@ -507,22 +784,31 @@ export async function runEvolutionMcpServer(options: McpServerOptions): Promise<
         const prefix = ((args.subjectPrefix as string | undefined) ?? "").toLowerCase();
         // R07 修复：只返回可见有效事实（排除已 forget 与被取代的旧记录）
         const facts = visibleFacts(await store.listFacts({ limit: 0, experimentId: expId }));
-        const hits = facts
+        const filtered = facts
           .filter((f) => (prefix ? f.subject.toLowerCase().startsWith(prefix) : true))
-          .slice(0, Number(args.limit ?? 20))
-          .map((f) => ({
-            factId: f.factId,
-            subject: f.subject,
-            statement: f.statement,
-            tags: f.tags,
-            source: f.source,
-            evidenceRefs: f.evidenceRefs?.map((r) => ({
-              path: r.path,
-              startLine: r.startLine,
-              endLine: r.endLine,
-              symbol: r.symbol,
-            })),
-          }));
+          .slice(0, Number(args.limit ?? 20));
+        const staleMemo = new Map();
+        const hits = await Promise.all(
+          filtered.map(async (f) => {
+            const stale = resolvedCwd
+              ? await computeFactStaleness(f, staleMemo).catch(() => null)
+              : null;
+            return {
+              factId: f.factId,
+              subject: f.subject,
+              statement: f.statement,
+              tags: f.tags,
+              source: f.source,
+              ...(stale ? { staleness: stale.status } : {}),
+              evidenceRefs: f.evidenceRefs?.map((r) => ({
+                path: r.path,
+                startLine: r.startLine,
+                endLine: r.endLine,
+                symbol: r.symbol,
+              })),
+            };
+          }),
+        );
         return { content: [{ type: "text", text: JSON.stringify(hits, null, 2) }] };
       }),
   );
@@ -689,6 +975,73 @@ export async function runEvolutionMcpServer(options: McpServerOptions): Promise<
         return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
       },
     );
+
+    server.registerTool(
+      "evolution_forget",
+      {
+        title: "Evolution Forget Fact",
+        description:
+          "Retire an obsolete or incorrect fact in the bound workspace by appending a superseding tombstone record.",
+        inputSchema: {
+          fact_id: z.string().describe("Fact ID to retire in the current workspace"),
+          reason: z.string().describe("Optional reason for forgetting the fact").optional(),
+        },
+      },
+      async (args) => {
+        const result = await forgetFactViaMcpGate(
+          {
+            storageRoot,
+            backend,
+            workspaceCwd: resolvedCwd,
+            defaultExperimentId: defaultExpId,
+          },
+          {
+            factId: String(args.fact_id ?? "").trim(),
+            reason: typeof args.reason === "string" ? args.reason : undefined,
+          },
+        );
+        return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+      },
+    );
+
+    server.registerTool(
+      "evolution_promote",
+      {
+        title: "Evolution Promote Skill",
+        description:
+          "Promote a verified cluster of >=3 consistent active facts in the bound workspace into a pending-eval skill.",
+        inputSchema: {
+          name: z.string().describe("Concise kebab-case skill name"),
+          description: z.string().describe("Short description of when to apply this skill"),
+          source_fact_ids: z
+            .array(z.string())
+            .describe("At least 3 active fact IDs from the current workspace"),
+          content: z
+            .string()
+            .describe("Optional markdown body; auto-drafted from source facts if omitted")
+            .optional(),
+        },
+      },
+      async (args) => {
+        const result = await promoteSkillViaMcpGate(
+          {
+            storageRoot,
+            backend,
+            workspaceCwd: resolvedCwd,
+            defaultExperimentId: defaultExpId,
+          },
+          {
+            name: String(args.name ?? "").trim(),
+            description: String(args.description ?? "").trim(),
+            sourceFactIds: Array.isArray(args.source_fact_ids)
+              ? args.source_fact_ids.map(String)
+              : [],
+            content: typeof args.content === "string" ? args.content : undefined,
+          },
+        );
+        return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+      },
+    );
   }
 
   await server.connect(new StdioServerTransport());
@@ -698,4 +1051,4 @@ export function defaultEvolutionStorageRoot(): string {
   return path.join(os.homedir(), ".dsh", "self-evolution");
 }
 
-export type { EvolutionStore };
+export type { EvolutionStore, IEvolutionStore };

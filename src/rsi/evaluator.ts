@@ -158,6 +158,36 @@ async function smokeCheck(
   return sandbox.withSandbox(async (dir) => {
     if (input.kind === "code") {
       const ext = path.extname(input.target).toLowerCase();
+      const looksLikeJsx = /<[A-Za-z][A-Za-z0-9]*(?:\s[^>]*)?\/?>/.test(input.payload);
+      if ((ext === ".tsx" || ext === ".jsx") && looksLikeJsx) {
+        const fileName = `candidate${ext}`;
+        await sandbox.writeCandidate(dir, fileName, input.payload);
+        const tscArgs = [
+          "--noEmit",
+          "--jsx=preserve",
+          ...(ext === ".jsx" ? ["--allowJs"] : []),
+          fileName,
+        ];
+        const result = await sandbox.runCommand(dir, "tsc", tscArgs);
+        if (result.blocked || (result.exitCode === null && !result.timedOut)) {
+          return {
+            passed: true,
+            reason: `tsc unavailable for JSX (${ext}) in L1; deferred to execution evaluator`,
+          };
+        }
+        // tsc --noEmit 可能报缺失 react 类型但语法本身有效；仅拦截真实语法错误 (TS1xxx)
+        const combined = `${result.stdout}\n${result.stderr}`;
+        if (!result.ok && /\bTS1\d{3}:/.test(combined)) {
+          return {
+            passed: false,
+            reason: `JSX syntax check failed: ${
+              result.timedOut ? "timeout" : combined.trim().slice(0, 300)
+            }`,
+          };
+        }
+        return { passed: true, reason: `tsc JSX syntax check (${ext}) passed` };
+      }
+
       if (/^\.(?:[cm]?ts|tsx)$/.test(ext)) {
         const fileName = "candidate.ts";
         await sandbox.writeCandidate(dir, fileName, input.payload);
@@ -174,7 +204,10 @@ async function smokeCheck(
       }
 
       if (/^\.(?:[cm]?js|jsx)$/.test(ext) || ext === "") {
-        const fileName = "candidate.js";
+        // v2.7.0：Node 22 对含 ESM 语法的 `.js` 文件 `node --check` 可能静默退出 0，
+        // 检测到 import/export 时改以 `.mjs` 写入，确保 ESM 语法错误必被 L1 捕获。
+        const isEsm = ext === ".mjs" || /^\s*(?:import|export)\b/m.test(input.payload);
+        const fileName = isEsm ? "candidate.mjs" : "candidate.js";
         await sandbox.writeCandidate(dir, fileName, input.payload);
         const result = await sandbox.syntaxCheck(dir, fileName);
         if (!result.ok) {

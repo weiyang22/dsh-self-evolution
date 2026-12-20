@@ -12,6 +12,7 @@
  */
 import type { Agent } from "@deepseek-ai/dsh-agent";
 import type { SubagentRuntime } from "@deepseek-ai/dsh-subagent";
+import { extractSubagentTokenUsage, type SubagentTokenUsage } from "./g2-llm-judge.js";
 import type { EvolutionFact, EvidenceRef } from "./types.js";
 import type { EvolutionStore } from "./store.js";
 import type { Recall } from "./recall.js";
@@ -67,6 +68,8 @@ export interface ReflectionTurn {
    * 避免非反思轮次产生多余的磁盘锁与预算账本 I/O。返回 false 时跳过本次反思。
    */
   beforeSpawn?: () => Promise<boolean>;
+  /** v2.7.0：透传子代理返回的真实 token 用量给预算账本精准结算。 */
+  onUsage?: (usage: SubagentTokenUsage) => void;
 }
 
 export class Reflector {
@@ -128,6 +131,8 @@ export class Reflector {
           // 指令明确只允许 evolution_record / evolution_search。
         });
         const result = await run.result;
+        const usage = extractSubagentTokenUsage(result);
+        if (usage) turn.onUsage?.(usage);
         const output = result.output
           .filter((block): block is { type: "text"; text: string } => block.type === "text")
           .map((block) => block.text)

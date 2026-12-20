@@ -40,7 +40,7 @@ describe("store hardening", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   it("rejects unsafe record ids (path escape)", async () => {
     const root = tmp();

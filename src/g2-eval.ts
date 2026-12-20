@@ -57,13 +57,21 @@ export interface VerdictOptions {
    * 也能因全对持平而通过）。
    */
   requireImprovement?: boolean;
+  /**
+   * v2.7.0：最小效应量容差（默认 0，向后兼容）。
+   * 在非确定性 LLM Judge 场景下（如设为 0.05），`[-minEffectSize, +minEffectSize]`
+   * 区间内的微小采样抖动视为持平，既避免单题 -0.05 误杀有效技能，也要求严格改进
+   * 超过噪声阈值。
+   */
+  minEffectSize?: number;
 }
 
 const EPSILON = 1e-9;
 
 /**
- * 判定技能评测结果。规格：无回归（injected >= baseline - ε）且至少一对
- * 严格改进 → verified；否则 tombstoned；空结果 fail-closed。
+ * 判定技能评测结果。规格：无回归（injected >= baseline - minEffectSize - ε）
+ * 且至少一对严格改进（injected > baseline + minEffectSize + ε）→ verified；
+ * 否则 tombstoned；空结果 fail-closed。
  *
  * 第二参数向后兼容：传 boolean 等价于 { requireAllNonRegressive: bool }。
  */
@@ -77,14 +85,15 @@ export function decideVerdict(
       : options;
   const requireAllNonRegressive = opts.requireAllNonRegressive ?? true;
   const requireImprovement = opts.requireImprovement ?? true;
+  const effectMargin = Math.max(0, opts.minEffectSize ?? 0);
   const regressions = results.filter(
-    (r) => r.injectedScore < r.baselineScore - EPSILON,
+    (r) => r.injectedScore < r.baselineScore - effectMargin - EPSILON,
   );
   const improvementsOrParity = results.filter(
-    (r) => r.injectedScore >= r.baselineScore - EPSILON,
+    (r) => r.injectedScore >= r.baselineScore - effectMargin - EPSILON,
   );
   const improvements = results.filter(
-    (r) => r.injectedScore > r.baselineScore + EPSILON,
+    (r) => r.injectedScore > r.baselineScore + effectMargin + EPSILON,
   );
   const regressive = requireAllNonRegressive
     ? regressions.length > 0
