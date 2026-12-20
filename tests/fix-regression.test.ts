@@ -1,15 +1,9 @@
 /**
- * Regression tests for the store/registry hardening fix batch:
- *  1. list* limit: 0 = no truncation (reindex must see the whole store)
- *  2. record ids are sanitized (no path escape via crafted ids)
- *  3. corrupt records are skipped, not fatal
- *  4. SkillRegistry.retire revokes runtime registration + deletes SKILL.md
- *  5. evolution_self_modify re-verifies evidence hashes (gate symmetry)
+ * Regression tests for the store/registry hardening fix batch (v2.6.0 · R17 + R30).
  */
 import { describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, existsSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -18,7 +12,8 @@ import { EvolutionStore } from "../src/store.js";
 import { Recall } from "../src/recall.js";
 import { SelfModifyGate } from "../src/selfmodify.js";
 import { SkillRegistry } from "../src/skill-registry.js";
-import { registerTools } from "../src/tools.js";
+import { writeSkillMarkdown } from "../src/skill-files.js";
+import { registerTools, type ToolRuntimeShape } from "../src/tools.js";
 
 function tmp(): string {
   return mkdtempSync(path.join(tmpdir(), "fix-regression-"));
@@ -40,8 +35,6 @@ describe("store hardening", () => {
           evidenceRefs: evidence,
         });
       }
-      // limit 必填（v0.4.1）：不再存在"默认 200"这种静默截断；调用方必须
-      // 声明意图——正数 = 分页，0 = 全量（reindex/聚类/召回索引用）。
       expect((await store.listFacts({ limit: 200 })).length).toBe(200);
       expect((await store.listFacts({ limit: 0 })).length).toBe(205);
     } finally {
@@ -92,17 +85,18 @@ describe("store hardening", () => {
   });
 });
 
-describe("SkillRegistry (G2 tombstone closes runtime registration and SKILL.md discovery)", () => {
-  it("retire() calls the runtime disposer and removes the SKILL.md directory", async () => {
+describe("SkillRegistry (G2 tombstone closes runtime registration and managed SKILL.md safely)", () => {
+  it("retire() calls the runtime disposer and removes plugin-managed SKILL.md", async () => {
     const root = tmp();
     try {
       const registry = new SkillRegistry();
       let disposed = false;
       registry.track("skill_abc", { name: "doomed-skill", dispose: () => { disposed = true; } });
-      const dir = path.join(root, "doomed-skill");
-      await mkdir(dir, { recursive: true });
-      await writeFile(path.join(dir, "SKILL.md"), "---\nname: doomed-skill\n---\n", "utf8");
+      await writeSkillMarkdown(root, "doomed-skill", "---\nname: doomed-skill\n---\n", {
+        skillId: "skill_abc",
+      });
 
+      const dir = path.join(root, "doomed-skill");
       const removed = await registry.retire("skill_abc", "doomed-skill", root);
       expect(removed).toBe(true);
       expect(disposed).toBe(true);
@@ -112,16 +106,24 @@ describe("SkillRegistry (G2 tombstone closes runtime registration and SKILL.md d
     }
   });
 
-  it("retire() works for untracked skills (boot reconciliation path)", async () => {
+  it("retire() removes untracked managed skills (boot reconciliation) while preserving unmanaged user files (R17)", async () => {
     const root = tmp();
     try {
       const registry = new SkillRegistry();
-      const dir = path.join(root, "legacy-tombstone");
-      await mkdir(dir, { recursive: true });
-      await writeFile(path.join(dir, "SKILL.md"), "x", "utf8");
-      const removed = await registry.retire("skill_old", "legacy-tombstone", root);
+      await writeSkillMarkdown(root, "managed-tombstone", "x", { skillId: "skill_old" });
+      const removed = await registry.retire("skill_old", "managed-tombstone", root);
       expect(removed).toBe(true);
-      expect(existsSync(dir)).toBe(false);
+      expect(existsSync(path.join(root, "managed-tombstone"))).toBe(false);
+
+      // Unmanaged user directory + sibling file must NEVER be deleted
+      const userDir = path.join(root, "user-handwritten");
+      await mkdir(userDir, { recursive: true });
+      await writeFile(path.join(userDir, "SKILL.md"), "user content", "utf8");
+      await writeFile(path.join(userDir, "notes.txt"), "keep me", "utf8");
+      const removedUser = await registry.retire("skill_other", "user-handwritten", root);
+      expect(removedUser).toBe(false);
+      expect(existsSync(path.join(userDir, "SKILL.md"))).toBe(true);
+      expect(existsSync(path.join(userDir, "notes.txt"))).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -141,15 +143,13 @@ describe("evolution_self_modify evidence gate symmetry", () => {
 
   function capturedTools() {
     const tools: Array<{ name: string; execute: (a: unknown, e?: unknown) => Promise<unknown> }> = [];
-    return {
-      runtime: {
-        register: (def: { name: string; execute: (a: unknown, e?: unknown) => Promise<unknown> }) => {
-          tools.push(def);
-          return () => {};
-        },
+    const runtime: ToolRuntimeShape = {
+      register: (def) => {
+        tools.push(def as unknown as { name: string; execute: (a: unknown, e?: unknown) => Promise<unknown> });
+        return () => {};
       },
-      tools,
     };
+    return { runtime, tools };
   }
 
   it("forged evidence sha256 is rejected and audited (previously passed)", async () => {
@@ -166,7 +166,6 @@ describe("evolution_self_modify evidence gate symmetry", () => {
       });
       const selfModify = tools.find((t) => t.name === "evolution_self_modify")!;
 
-      // Forged hash → reject + audit trail.
       await expect(
         selfModify.execute(
           {
@@ -181,7 +180,6 @@ describe("evolution_self_modify evidence gate symmetry", () => {
       expect(mods.length).toBe(1);
       expect(mods[0]!.status).toBe("rejected");
 
-      // Real hash → reaches the policy gate (allowed when cordis enabled).
       const real = createHash("sha256").update("real content\n").digest("hex");
       const result = (await selfModify.execute(
         {

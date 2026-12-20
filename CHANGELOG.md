@@ -2,6 +2,51 @@
 
 本项目的所有重要变更记录在此文件中。
 
+## 2.6.0 (2026-12-20) · Astra 全量 30 项检视意见收敛
+
+依据 `dsh-self-evolution-v2.6.0-upgrade.zip` 升级包完成落地（逐项修复说明见
+`CHANGELOG-v2.6.0.md` 与 `REVIEW_AND_FIX_v2.6.0.md`）：
+
+### 安全与所有权（P0）
+- 彻底移除 `~/.dsh/skills/<name>/` 的目录递归删除（R17）；新增
+  `.dsh-self-evolution-managed.json` 归属清单，仅按 `skillId + experimentId +
+  contentSha256` 精确匹配删除单个托管 `SKILL.md`，用户手写技能与同级文件零误删。
+- pending-eval 候选只落私有候选区 `<storageRoot>/rsi/candidates/`，G2 `verified`
+  或回滚恢复 `verified` 时才原子发布（R15）；`onAfterApply` 按 `skillId` 精确复评（R24）。
+
+### 并发、预算与工作区隔离（P1/P2）
+- 文件锁升级为 `{ pid, token, host }` + 心跳续租 + `process.kill(pid, 0)` 存活核验 +
+  释放前 token 校验（R04）；两阶段可恢复提交 `.staging/ → appendAudit → rename`（R26）。
+- 预算账本严格 Schema 校验 + 同日持久故障锁 `budget-ledger.corrupt-lock.json`（R02），
+  预留 ID 幂等结算下沉到每次 `runSubagent()` / `judge` 激活（R03）。
+- File（`.revision` + 目录 mtime）与 SQLite（`store_meta.revision`）跨进程变更序号统一（R06）；
+  `approve/rollback/pareto/lineage`、`archive`、`evolution_archive_query` 强校验会话工作区（R12）。
+- RSI 回滚绑定「当前最新 applied + 内容一致」（R14）；应用失败自动回滚存储字段（R13）。
+
+### 评测可信度（P1/P2/P3）
+- 整文件 / diff 载荷形态由 L0 裁决（含非法 diff 拒绝），语法检查交给 L1 按扩展名分派
+  （`.py` 走 `python3 -m py_compile`），执行模式强校验 `exec.ok === true`（R21）。
+- held-out 题单次切分后再进提案上下文，绝不泄漏（R19）；`skipL3` 分支强制 Fail-Closed（R20）。
+- 评测结果绑定不可变内容指纹（R18）：`contentHash` 收敛为 `skillContentForHash()`，
+  不再覆盖 `utility` / `evalStatus` / `evaluatedAt` / `followMisses` 等运行时遥测，
+  双后端同口径并自动迁移历史落盘记录。
+- `loadScopedEvalTasks` 新增 `allowGlobalFallback`，G2 非默认工作区不回退全局题（R16）。
+
+### 跨宿主与工程基建（P2/P3）
+- `scope.ts` 统一 `path.resolve(cwd.trim())`，DSH / Codex / Antigravity 同口径（R09）；
+  MCP 帮助与 `docs/hosts.md` 切换为构建产物 `lib/types/mcp-server-cli.js`（R05）。
+- MCP 写入门禁拒绝未知/跨工作区 `supersedes`，召回默认只返回可见活动事实（R07/R08）。
+- `/evolution forget` 即时刷新 `Recall` / `VectorIndex`（R11）；`blend()` 融合后重排（R28）；
+  去重键绑定工作区与规则标识（R22）；`ingestChains` 消除 `unhandledRejection`（R29）。
+- `tsconfig.test.json` 修正 `rootDir`/`exclude`，测试类型检查纳入 `pnpm check`，
+  清零全部 30 条测试 TS 诊断（R30）。
+
+### 落地说明
+- 本机验收：`pnpm check` 通过（44 个测试文件 / 397 项用例 0 失败；测试类型检查覆盖
+  43 个 `tests/*.test.ts`），并修复升级包内 2 项自相矛盾缺陷（L0 短整文件误判、
+  contentHash 含遥测），详见 `CHANGELOG-v2.6.0.md` 末节与
+  `tests/content-hash-invariant.test.ts`。升级 zip 落地后已删除。
+
 ## 2.5.2 (2026-12-20) · Final Consolidated Release：跨宿主 MCP 桥接 + 并发/预算/极性加固
 
 依据 `dsh-self-evolution-v2.5.2-final.zip` 升级包完成落地（详见 `CHANGELOG-v2.5.2.md`

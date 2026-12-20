@@ -1,27 +1,17 @@
 /**
- * Skill lifecycle registry — closes the G2 tombstone loop.
+ * Skill lifecycle registry — closes the G2 tombstone loop safely (v2.6.0 · R17).
  *
- * A promoted skill lives on THREE channels at once:
- *   1. store record (evalStatus: pending-eval → verified | tombstoned)
- *   2. runtime registration (ctx.skills.register — model-invocable now)
- *   3. persisted SKILL.md under the user skills root (~/.dsh/skills)
- *
- * Before this module existed, tombstoning only flipped channel 1: the
- * runtime registration was never revoked (its disposer was discarded) and
- * the SKILL.md file was never removed, so the next process start reloaded
- * tombstoned skills as plain user skills — the G2 verdict was bypassed.
- *
- * SkillRegistry tracks channel 2 per skillId so `retire()` can revoke both
- * channel 2 and 3 when the eval verdict lands on "tombstoned".
+ * 绝不按名称递归删除 ~/.dsh/skills/<name>/：磁盘清理委托给
+ * `removeManagedSkillMarkdown`，校验归属清单、skillId/experimentId 与文件哈希，
+ * 仅删除插件自身写出且未被用户改写的单个 SKILL.md。
  */
-import { rm } from "node:fs/promises";
-import path from "node:path";
-
-import { skillMarkdownPath } from "./skill-files.js";
+import { removeManagedSkillMarkdown } from "./skill-files.js";
 
 export interface SkillRegistration {
   /** Skill name (also the SKILL.md directory name under the skills root). */
   name: string;
+  /** Optional workspace experiment scope owning this registration. */
+  experimentId?: string;
   /** Disposer returned by the host skill registry, when registered. */
   dispose?: () => void;
 }
@@ -40,13 +30,13 @@ export class SkillRegistry {
 
   /**
    * Revoke a tombstoned skill: unregister the runtime skill (best-effort)
-   * and remove its persisted SKILL.md directory. Returns true when at
-   * least one channel had something to remove. Never throws — callers log.
+   * and safely remove ONLY the plugin-owned SKILL.md file (never recursive rm).
    */
   async retire(
     skillId: string,
     name: string | undefined,
     skillFilesRoot?: string,
+    experimentId?: string,
   ): Promise<boolean> {
     let removed = false;
     const reg = this.regs.get(skillId);
@@ -62,11 +52,15 @@ export class SkillRegistry {
     const dirName = name ?? reg?.name;
     if (skillFilesRoot && dirName) {
       try {
-        const dir = path.dirname(skillMarkdownPath(skillFilesRoot, dirName));
-        await rm(dir, { recursive: true, force: true });
-        removed = true;
+        const diskRemoved = await removeManagedSkillMarkdown(skillFilesRoot, dirName, {
+          skillId,
+          ...(experimentId ?? reg?.experimentId
+            ? { experimentId: experimentId ?? reg?.experimentId }
+            : {}),
+        });
+        if (diskRemoved) removed = true;
       } catch {
-        // rm(force) already swallows ENOENT; anything else is non-fatal.
+        // Never throw on retire — preserve user files on any ambiguity.
       }
     }
     return removed;

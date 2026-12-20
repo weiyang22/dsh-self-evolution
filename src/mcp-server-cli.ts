@@ -1,13 +1,6 @@
 #!/usr/bin/env node
 /**
- * MCP 跨宿主桥接 CLI 入口（v2.5.2，适配 Codex / Antigravity / 任意 MCP 客户端）。
- *
- * v2.5.2 修复：
- * 1. 读取 `EVOLUTION_STORAGE_ROOT` 环境变量（此前 docs/hosts.md 有文档但代码未读取）；
- * 2. 默认将工作区归一化为 `path.resolve(workspace ?? EVOLUTION_WORKSPACE ?? process.cwd())`，
- *    彻底修复 Antigravity `--workspace "."` 与 Codex `cwd = "..."` 算错哈希、命中不到 DSH 记忆的问题；
- * 3. 支持 `--backend auto|file|sqlite`（及 `EVOLUTION_STORAGE_BACKEND`），自动识别 `evolution.db`；
- * 4. 支持 `--writable`（及 `EVOLUTION_MCP_WRITABLE=true`）开放统一 G1 门禁校验的 `evolution_record`。
+ * MCP 跨宿主桥接 CLI 入口（v2.6.0 · R05 统一切换构建产物 lib/types/mcp-server-cli.js，不依赖 tsx）。
  */
 import path from "node:path";
 import {
@@ -74,19 +67,19 @@ export function parseMcpCliArgs(
 }
 
 export const MCP_CLI_HELP = [
-  "dsh-self-evolution MCP bridge (v2.5.2)",
+  "dsh-self-evolution MCP bridge (v2.6.0)",
   "",
-  "Usage:",
-  "  node --import tsx src/mcp-server-cli.ts [options]",
+  "Usage (run `pnpm build` in the plugin repo first):",
+  "  node /absolute/path/to/dsh-self-evolution/lib/types/mcp-server-cli.js [options]",
   "",
   "Options:",
-  "  --storage-root <dir>     Storage root (env: EVOLUTION_STORAGE_ROOT, default: ~/.dsh/self-evolution)",
-  "  --workspace <cwd>        Workspace directory (env: EVOLUTION_WORKSPACE, default: process.cwd())",
-  "  --all-workspaces         Disable workspace scoping (search across all workspaces)",
-  "  --backend <auto|file|sqlite>  Storage backend (env: EVOLUTION_STORAGE_BACKEND, default: auto)",
-  "  --writable               Enable G1 evidence-gated evolution_record tool (env: EVOLUTION_MCP_WRITABLE=true)",
-  "  --read-only              Force read-only mode (default)",
-  "  -h, --help               Show this help",
+  "  --storage-root <dir>        Storage root (env: EVOLUTION_STORAGE_ROOT, default: ~/.dsh/self-evolution)",
+  "  --workspace <cwd>           Workspace directory (env: EVOLUTION_WORKSPACE, default: process.cwd())",
+  "  --all-workspaces            Disable workspace binding (allow cross-workspace queries)",
+  "  --backend <auto|file|sqlite> Storage backend (env: EVOLUTION_STORAGE_BACKEND, default: auto)",
+  "  --writable                  Enable G1 evidence-gated evolution_record tool (env: EVOLUTION_MCP_WRITABLE=true)",
+  "  --read-only                 Force read-only mode (default)",
+  "  -h, --help                  Show this help",
   "",
   "Tools:",
   "  Read-only: evolution_search, evolution_list, evolution_metrics,",
@@ -94,7 +87,6 @@ export const MCP_CLI_HELP = [
   "  Writable:  evolution_record (only when --writable / EVOLUTION_MCP_WRITABLE=true)",
 ].join("\n");
 
-// 仅作为主模块直接执行时启动 stdio server（便于单测直接 import parseMcpCliArgs）
 const invokedAsMain =
   typeof process.argv[1] === "string" &&
   /mcp-server-cli\.(ts|js|mjs|cjs)$/.test(process.argv[1]);

@@ -1,6 +1,7 @@
 /**
- * G2 真实评测 provider — v2.4.2 跨平台路径消毒与旧路径兼容回退。
+ * G2 真实评测 provider — v2.6.0（R16 明确全局回退策略 + R25 返回实际任务源文件与快照摘要）。
  */
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import type { EvolutionFact, EvolutionSkill } from "./types.js";
@@ -15,6 +16,24 @@ export interface EvalTask {
   expected_behavior?: string;
 }
 
+export interface LoadedEvalTasksSnapshot {
+  tasks: EvalTask[];
+  /** 实际命中的任务文件绝对路径（无文件或为空时为 undefined）。 */
+  sourcePath?: string;
+  /** 实际任务文件内容 SHA-256（含 sha256: 前缀）。 */
+  sha256?: string;
+  lineCount?: number;
+}
+
+export interface LoadScopedEvalTasksOptions {
+  /**
+   * 是否允许在无 per-scope 任务文件时回退到全局 eval/tasks.v1.jsonl。
+   * - 默认 true（保持 RSI 与旧调用方向后兼容）；
+   * - G2 评测非默认工作区时必须显式传 false（R16），防全局元题误杀领域 skill。
+   */
+  allowGlobalFallback?: boolean;
+}
+
 export async function loadEvalTasks(file: string): Promise<EvalTask[]> {
   const content = await readFile(file, "utf-8");
   return parseEvalTasks(content);
@@ -26,6 +45,24 @@ export async function loadEvalTasksIfExists(file: string): Promise<EvalTask[]> {
     return parseEvalTasks(content);
   } catch {
     return [];
+  }
+}
+
+export async function loadEvalTasksSnapshotIfExists(
+  file: string,
+): Promise<LoadedEvalTasksSnapshot> {
+  try {
+    const content = await readFile(file, "utf-8");
+    const tasks = parseEvalTasks(content);
+    if (tasks.length === 0) return { tasks: [] };
+    return {
+      tasks,
+      sourcePath: file,
+      sha256: "sha256:" + createHash("sha256").update(content).digest("hex"),
+      lineCount: Math.max(1, content.split("\n").length),
+    };
+  } catch {
+    return { tasks: [] };
   }
 }
 
@@ -145,10 +182,21 @@ export function scopedEvalTasksPath(storageRoot: string, experimentId: string): 
   return path.join(storageRoot, "eval", sanitizeScopeDirName(experimentId), "tasks.v1.jsonl");
 }
 
-export async function loadScopedEvalTasks(storageRoot: string, experimentId?: string): Promise<EvalTask[]> {
+/**
+ * 加载作用域评测任务并返回实际命中的文件路径与内容哈希快照（R16 + R25）。
+ */
+export async function loadScopedEvalTasksWithSource(
+  storageRoot: string,
+  experimentId?: string,
+  options: LoadScopedEvalTasksOptions = {},
+): Promise<LoadedEvalTasksSnapshot> {
+  const allowGlobalFallback = options.allowGlobalFallback ?? true;
   if (experimentId) {
-    const primary = await loadEvalTasksIfExists(scopedEvalTasksPath(storageRoot, experimentId));
-    if (primary.length > 0) return primary;
+    const primary = await loadEvalTasksSnapshotIfExists(
+      scopedEvalTasksPath(storageRoot, experimentId),
+    );
+    if (primary.tasks.length > 0) return primary;
+
     const safeName = sanitizeScopeDirName(experimentId);
     const isSafeLegacy =
       process.platform !== "win32" &&
@@ -157,9 +205,26 @@ export async function loadScopedEvalTasks(storageRoot: string, experimentId?: st
       !experimentId.includes("\\") &&
       !experimentId.includes("..");
     if (isSafeLegacy) {
-      const legacy = await loadEvalTasksIfExists(path.join(storageRoot, "eval", experimentId, "tasks.v1.jsonl"));
-      if (legacy.length > 0) return legacy;
+      const legacy = await loadEvalTasksSnapshotIfExists(
+        path.join(storageRoot, "eval", experimentId, "tasks.v1.jsonl"),
+      );
+      if (legacy.tasks.length > 0) return legacy;
+    }
+    if (!allowGlobalFallback) {
+      return { tasks: [] };
     }
   }
-  return loadEvalTasksIfExists(defaultEvalTasksPath(storageRoot));
+  if (!allowGlobalFallback) {
+    return { tasks: [] };
+  }
+  return loadEvalTasksSnapshotIfExists(defaultEvalTasksPath(storageRoot));
+}
+
+export async function loadScopedEvalTasks(
+  storageRoot: string,
+  experimentId?: string,
+  options: LoadScopedEvalTasksOptions = {},
+): Promise<EvalTask[]> {
+  const snap = await loadScopedEvalTasksWithSource(storageRoot, experimentId, options);
+  return snap.tasks;
 }

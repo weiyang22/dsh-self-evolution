@@ -1,5 +1,5 @@
 import { describe, expect, it, beforeEach } from "vitest";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -123,9 +123,7 @@ describe("EvolutionStore", () => {
     expect(mod.protectedPathCheck.allowed).toBe(true);
 
     const audit = await s.listAudit();
-    expect(
-      audit.some((a) => a.eventType === "evolution.modification.proposed"),
-    ).toBe(true);
+    expect(audit.some((a) => a.eventType === "evolution.modification.proposed")).toBe(true);
     await rm(root, { recursive: true, force: true });
   });
 
@@ -138,7 +136,6 @@ describe("EvolutionStore", () => {
       source: "user:local",
       evidenceRefs: [ev("a.md", 1, 1)],
     });
-    // small delay so createdAt differs
     await new Promise((r) => setTimeout(r, 5));
     const f2 = await s.putFact({
       subject: "second",
@@ -166,7 +163,6 @@ describe("EvolutionStore", () => {
       source: "user:local",
       evidenceRefs: [ev("kv.md", 1, 1)],
     });
-    // Find the audit key — the store writes `audit/<eventId>` keyed entries.
     const mirroredKey = [...kv.keys()].find((k) => k.startsWith("audit/"));
     expect(mirroredKey).toBeDefined();
     const mirrored = kv.get(mirroredKey!) as { eventType: string };
@@ -178,7 +174,6 @@ describe("EvolutionStore", () => {
   it("does not break when the storageDomain seam is absent", async () => {
     const s = new EvolutionStore({ root, requireAudit: true });
     await s.init();
-    // Just verify writes still succeed without a seam.
     const fact = await s.putFact({
       subject: "no-kv",
       statement: "ok without domain",
@@ -201,16 +196,13 @@ describe("EvolutionStore", () => {
       subject: "my fake fact",
     });
     const audit = await s.listAudit();
-    const rejected = audit.filter(
-      (e) => e.eventType === "evolution.fact.rejected",
-    );
+    const rejected = audit.filter((e) => e.eventType === "evolution.fact.rejected");
     expect(rejected).toHaveLength(1);
     expect(rejected[0]!.payload).toMatchObject({
       reason: "sha256 mismatch for bad.md",
       subject: "my fake fact",
     });
     expect(rejected[0]!.experimentId).toBe("workspace:abc");
-    // rejection must not create any fact state
     expect(await s.listFacts({ limit: 0 })).toHaveLength(0);
     await rm(root, { recursive: true, force: true });
   });

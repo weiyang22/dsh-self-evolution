@@ -1,11 +1,5 @@
 /**
- * G2 LLM 判分单测 — v0.3 效度修复。
- *
- * 覆盖：
- *  1. parseScore：合法/非法 LLM 输出解析
- *  2. judgeSkillUsefulness：subagent 正常返回 / 失败 / 输出不可解析
- *  3. evaluateSkillWithJudge：LLM 分数替代检索排名；判分不可用 → 整体
- *     返回 null（调用方回退检索路径）
+ * G2 LLM 判分单测（v2.6.0 · 修复 R30 未使用参数诊断）。
  */
 import { describe, expect, it } from "vitest";
 
@@ -32,7 +26,6 @@ function skill(name: string, content: string): EvolutionSkill {
   } as unknown as EvolutionSkill;
 }
 
-/** 构造一个返回固定文本的 mock subagent 接缝。 */
 function mockSeam(responses: string[] | Error) {
   let call = 0;
   return {
@@ -93,11 +86,7 @@ describe("judgeSkillUsefulness", () => {
 
 describe("evaluateSkillWithJudge", () => {
   const target = skill("target", "How to rotate auth tokens safely");
-  const alternative = skill(
-    "other",
-    "How to refresh an expired token and manage sessions",
-  );
-  // 基线对照取「最相关的可见替代 skill」——与生产一致，alternative 需可见。
+  const alternative = skill("other", "How to refresh an expired token and manage sessions");
   alternative.evalStatus = "verified";
   const tasks = [
     { id: "T1", query: "auth token rotation", expected_behavior: "inject-helpful" },
@@ -111,14 +100,12 @@ describe("evaluateSkillWithJudge", () => {
   };
 
   it("uses LLM usefulness scores instead of retrieval rank", async () => {
-    // 目标 skill 判 0.9；替代 skill 判 0.1 → 严格改进。
-    const judge = async (query: string, guidance: string) =>
+    const judge = async (_query: string, guidance: string) =>
       guidance.includes("auth token") ? 0.9 : 0.1;
     const results = await evaluateSkillWithJudge(target, tasks, makeIndex, judge);
     expect(results).not.toBeNull();
     const t1 = results!.find((r) => r.taskId === "T1")!;
     expect(t1.injectedScore).toBe(0.9);
-    // 基线 = 最相关替代 skill（sourdough）的 LLM 分数。
     expect(t1.baselineScore).toBe(0.1);
   });
 
@@ -126,7 +113,7 @@ describe("evaluateSkillWithJudge", () => {
     let calls = 0;
     const judge = async () => {
       calls += 1;
-      return calls === 2 ? null : 0.5; // 第二次判分失败
+      return calls === 2 ? null : 0.5;
     };
     const results = await evaluateSkillWithJudge(target, tasks, makeIndex, judge);
     expect(results).toBeNull();
@@ -138,16 +125,8 @@ describe("evaluateSkillWithJudge", () => {
       r.index([], [target]);
       return r;
     };
-    // 无替代 skill → baseline = judge(task, "")（空 guidance = 无注入表现），
-    // 不再是硬编码 0——否则「injected > 0」的改进判据近乎空洞。
-    const judge = async (_q: string, guidance: string) =>
-      guidance ? 0.9 : 0;
-    const results = await evaluateSkillWithJudge(
-      target,
-      tasks,
-      makeIndexSolo,
-      judge,
-    );
+    const judge = async (_q: string, guidance: string) => (guidance ? 0.9 : 0);
+    const results = await evaluateSkillWithJudge(target, tasks, makeIndexSolo, judge);
     const t1 = results!.find((r) => r.taskId === "T1")!;
     expect(t1.injectedScore).toBe(0.9);
     expect(t1.baselineScore).toBe(0);
@@ -165,7 +144,6 @@ describe("evaluateSkillWithJudge", () => {
       expected_behavior: "inject-helpful",
     }));
     await evaluateSkillWithJudge(target, manyTasks, makeIndex, judge, 5);
-    // maxTasks=5 截的是任务数；每任务 2 次判分（目标 + 替代基线）= 10。
     expect(judged).toBe(10);
   });
 });

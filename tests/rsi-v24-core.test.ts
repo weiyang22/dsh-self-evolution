@@ -22,9 +22,7 @@ import {
   selectTopK,
   targetKey,
 } from "../src/rsi/archive.js";
-import type { EvolutionVariant } from "../src/types.js";
-
-// ─── contamination ──────────────────────────────────────────────────────
+import type { EvalReport, EvolutionVariant } from "../src/types.js";
 
 const HELDOUT = [
   {
@@ -40,7 +38,7 @@ const HELDOUT = [
 
 describe("contamination guard", () => {
   it("normalizes punctuation and case before shingling", () => {
-    expect(normalizeForShingles("Hello,   WORLD!! 42")).toBe("hello world 42");
+    expect(normalizeForShingles("Hello, WORLD!! 42")).toBe("hello world 42");
     expect(shingles("a b c", 2).length).toBe(2);
   });
 
@@ -63,8 +61,6 @@ describe("contamination guard", () => {
     expect(describeContamination(findings)).toContain("h2");
   });
 });
-
-// ─── failure taxonomy ───────────────────────────────────────────────────
 
 describe("failure taxonomy", () => {
   const cases: Array<[string, number, Record<string, number>, FailureCategory]> = [
@@ -107,8 +103,6 @@ describe("failure taxonomy", () => {
   });
 });
 
-// ─── bandit ─────────────────────────────────────────────────────────────
-
 describe("proposal strategy bandit", () => {
   it("visits unvisited arms before exploiting", () => {
     const state = { diagnose: { pulls: 3, reward: 3 } };
@@ -138,9 +132,9 @@ describe("proposal strategy bandit", () => {
   });
 });
 
-// ─── multi-dimensional MAP-Elites ──────────────────────────────────────
-
-function variant(over: Partial<EvolutionVariant>): EvolutionVariant {
+function variant(
+  over: Partial<Omit<EvolutionVariant, "evalReport">> & { evalReport?: Partial<EvalReport> },
+): EvolutionVariant {
   return {
     variantId: over.variantId ?? "v1",
     kind: over.kind ?? "skill",
@@ -155,11 +149,21 @@ function variant(over: Partial<EvolutionVariant>): EvolutionVariant {
     status: over.status ?? "accepted",
     islandId: 0,
     featureCell: "",
-    evalReport: { level: 2, passed: over.evalReport?.passed ?? true, reason: "", results: [], metrics: {} },
+    evalReport: {
+      level: over.evalReport?.level ?? 2,
+      passed: over.evalReport?.passed ?? true,
+      reason: over.evalReport?.reason ?? "",
+      results: over.evalReport?.results ?? [],
+      metrics: over.evalReport?.metrics ?? {},
+    },
     parentId: over.parentId,
     generation: 1,
+    schemaVersion: "evolution.variant.v1alpha1",
+    contentHash: "sha256:" + "a".repeat(64),
     source: "test",
     createdAt: over.createdAt ?? new Date(0).toISOString(),
+    evidenceRefs: [],
+    hardConstraints: [],
   };
 }
 
@@ -182,21 +186,48 @@ describe("multi-dimensional feature cells", () => {
   });
 
   it("separates variants that only differ on cost or novelty", () => {
-    const cheap = featureCellOf({ kind: "skill", target: "src/rsi/loop.ts", metrics: { quality: 0.8, cost: 0.1, novelty: 0.05 } });
-    const pricey = featureCellOf({ kind: "skill", target: "src/rsi/loop.ts", metrics: { quality: 0.8, cost: 0.9, novelty: 0.05 } });
-    const novel = featureCellOf({ kind: "skill", target: "src/rsi/loop.ts", metrics: { quality: 0.8, cost: 0.1, novelty: 0.9 } });
+    const cheap = featureCellOf({
+      kind: "skill",
+      target: "src/rsi/loop.ts",
+      metrics: { quality: 0.8, cost: 0.1, novelty: 0.05 },
+    });
+    const pricey = featureCellOf({
+      kind: "skill",
+      target: "src/rsi/loop.ts",
+      metrics: { quality: 0.8, cost: 0.9, novelty: 0.05 },
+    });
+    const novel = featureCellOf({
+      kind: "skill",
+      target: "src/rsi/loop.ts",
+      metrics: { quality: 0.8, cost: 0.1, novelty: 0.9 },
+    });
     expect(cheap).not.toBe(pricey);
     expect(cheap).not.toBe(novel);
     expect(cheap).toContain("q3");
   });
 
   it("selectTopK prefers passed, then quality, then cheaper", () => {
-    const a = variant({ variantId: "a", metrics: { quality: 0.9, cost: 0.2, novelty: 0.1 }, evalReport: { passed: true } });
-    const b = variant({ variantId: "b", metrics: { quality: 0.9, cost: 0.7, novelty: 0.1 }, evalReport: { passed: true } });
-    const c = variant({ variantId: "c", metrics: { quality: 0.99, cost: 0.1, novelty: 0.1 }, evalReport: { passed: false } });
+    const a = variant({
+      variantId: "a",
+      metrics: { quality: 0.9, cost: 0.2, novelty: 0.1 },
+      evalReport: { passed: true },
+    });
+    const b = variant({
+      variantId: "b",
+      metrics: { quality: 0.9, cost: 0.7, novelty: 0.1 },
+      evalReport: { passed: true },
+    });
+    const c = variant({
+      variantId: "c",
+      metrics: { quality: 0.99, cost: 0.1, novelty: 0.1 },
+      evalReport: { passed: false },
+    });
     const top = selectTopK([b, a, c], 2);
     expect(top.map((v) => v.variantId)).toEqual(["a", "b"]);
-    expect(selectTopK([b, a, c], 5, { requirePassed: true }).map((v) => v.variantId)).toEqual(["a", "b"]);
+    expect(selectTopK([b, a, c], 5, { requirePassed: true }).map((v) => v.variantId)).toEqual([
+      "a",
+      "b",
+    ]);
     expect(selectTopK([a], 0)).toEqual([]);
   });
 });

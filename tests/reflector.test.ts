@@ -5,8 +5,7 @@ import path from "node:path";
 
 import { EvolutionStore } from "../src/store.js";
 import { Recall } from "../src/recall.js";
-import { Reflector } from "../src/reflector.js";
-import type { EvolutionFact } from "../src/types.js";
+import { DEFAULT_REFLECTOR_CONFIG, Reflector } from "../src/reflector.js";
 
 const ev = (path: string, startLine: number, endLine: number) => ({
   path,
@@ -28,7 +27,10 @@ describe("Reflector", () => {
   });
 
   it("shouldReflect fires at the configured interval", () => {
-    const r = new Reflector({ store, recall }, { turnInterval: 5, toolFilterPrefix: "evolution_" });
+    const r = new Reflector(
+      { store, recall },
+      { ...DEFAULT_REFLECTOR_CONFIG, turnInterval: 5 },
+    );
     expect(r.shouldReflect(0)).toBe(false);
     expect(r.shouldReflect(4)).toBe(false);
     expect(r.shouldReflect(5)).toBe(true);
@@ -90,9 +92,7 @@ describe("Reflector", () => {
     expect(persisted).toHaveLength(1);
     expect(persisted[0]?.subject).toBe("injected by reflector");
     const audit = await store.listAudit();
-    expect(
-      audit.some((a) => a.eventType === "evolution.fact.recorded"),
-    ).toBe(true);
+    expect(audit.some((a) => a.eventType === "evolution.fact.recorded")).toBe(true);
     await rm(root, { recursive: true, force: true });
   });
 });

@@ -1,5 +1,11 @@
 /**
- * v2.5.2 · 持久化每日预算硬熔断账本（跨进程原子预留 + 真正 Fail-Closed）。
+ * v2.6.0 · 持久化每日预算硬熔断账本（修复 R02 损坏仅拦截首次 + R03 重复结算双计）。
+ *
+ * 加固要点：
+ * 1. R02：严格校验账本结构（含 `{}` 拒绝），隔离损坏文件同时写入当日持久故障标记
+ *    `budget-ledger.corrupt-lock.json`，同日后续请求与进程重启均严格 Fail-Closed；
+ * 2. R03：记录已结算 reservationId（`committedReservationIds`），同 ID 重复调用
+ *    `commitReservation()` 幂等返回、绝不重复扣费与计数。
  */
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
@@ -29,6 +35,7 @@ export interface DailyLedgerDay {
   outputTokens: number;
   bySource: Record<string, { calls: number; spentUsd: number }>;
   reservations: Record<string, PendingReservation>;
+  committedReservationIds?: string[];
   lastUpdatedAt: string;
 }
 
@@ -51,6 +58,8 @@ export const DEFAULT_BUDGET_POLICY: Required<BudgetPolicy> = {
 };
 
 const CJK_RE = /[\u3400-\u9FFF\uF900-\uFAFF]/g;
+const UTC_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const MAX_COMMITTED_IDS = 2_000;
 
 export function estimateTextTokens(text: string): number {
   if (!text) return 0;
@@ -73,6 +82,7 @@ function emptyDay(utcDate: string): DailyLedgerDay {
     outputTokens: 0,
     bySource: {},
     reservations: {},
+    committedReservationIds: [],
     lastUpdatedAt: new Date().toISOString(),
   };
 }
@@ -84,9 +94,45 @@ class CorruptLedgerError extends Error {
   }
 }
 
+interface CorruptLockMarker {
+  utcDate: string;
+  detectedAt: string;
+  quarantinedPath?: string;
+  reason: string;
+}
+
+function isValidLedgerShape(parsed: unknown): parsed is DailyLedgerDay {
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return false;
+  const obj = parsed as Record<string, unknown>;
+  if (typeof obj.utcDate !== "string" || !UTC_DATE_RE.test(obj.utcDate)) return false;
+  if (typeof obj.spentUsd !== "number" || !Number.isFinite(obj.spentUsd) || obj.spentUsd < 0) return false;
+  if (typeof obj.calls !== "number" || !Number.isInteger(obj.calls) || obj.calls < 0) return false;
+  if (typeof obj.inputTokens !== "number" || !Number.isInteger(obj.inputTokens) || obj.inputTokens < 0) return false;
+  if (typeof obj.outputTokens !== "number" || !Number.isInteger(obj.outputTokens) || obj.outputTokens < 0) return false;
+  if (typeof obj.reservations !== "object" || obj.reservations === null || Array.isArray(obj.reservations)) return false;
+  if (typeof obj.bySource !== "object" || obj.bySource === null || Array.isArray(obj.bySource)) return false;
+  for (const r of Object.values(obj.reservations as Record<string, unknown>)) {
+    if (typeof r !== "object" || r === null || Array.isArray(r)) return false;
+    const item = r as Record<string, unknown>;
+    if (
+      typeof item.id !== "string" ||
+      typeof item.source !== "string" ||
+      typeof item.reservedUsd !== "number" ||
+      !Number.isFinite(item.reservedUsd) ||
+      item.reservedUsd < 0 ||
+      typeof item.createdAtMs !== "number" ||
+      !Number.isFinite(item.createdAtMs)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export class PersistentBudgetGuard {
   private readonly policy: Required<BudgetPolicy>;
   private readonly ledgerPath: string;
+  private readonly corruptMarkerPath: string;
   private readonly lockOptions?: FileLockOptions;
 
   constructor(
@@ -96,6 +142,7 @@ export class PersistentBudgetGuard {
   ) {
     this.policy = { ...DEFAULT_BUDGET_POLICY, ...policy };
     this.ledgerPath = path.join(storageRoot, "rsi", "budget-ledger.json");
+    this.corruptMarkerPath = path.join(storageRoot, "rsi", "budget-ledger.corrupt-lock.json");
     this.lockOptions = lockOptions;
   }
 
@@ -117,7 +164,65 @@ export class PersistentBudgetGuard {
     return { reservedUsd: Number(reservedUsd.toFixed(6)), reservedCalls };
   }
 
-  private async readDayUnlocked(today: string, nowMs: number): Promise<DailyLedgerDay> {
+  private async writeCorruptMarkerUnlocked(
+    today: string,
+    reason: string,
+    quarantinedPath?: string,
+  ): Promise<void> {
+    await mkdir(path.dirname(this.corruptMarkerPath), { recursive: true });
+    const marker: CorruptLockMarker = {
+      utcDate: today,
+      detectedAt: new Date().toISOString(),
+      ...(quarantinedPath ? { quarantinedPath } : {}),
+      reason,
+    };
+    const tmp = `${this.corruptMarkerPath}.tmp-${process.pid}-${randomUUID()}`;
+    try {
+      await writeFile(tmp, `${JSON.stringify(marker, null, 2)}\n`, "utf8");
+      await rename(tmp, this.corruptMarkerPath);
+    } catch {
+      await rm(tmp, { force: true }).catch(() => undefined);
+    }
+  }
+
+  private async checkCorruptMarkerUnlocked(today: string): Promise<void> {
+    let raw: string;
+    try {
+      raw = await readFile(this.corruptMarkerPath, "utf8");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw new CorruptLedgerError(`cannot read budget corrupt marker: ${(err as Error).message}`);
+    }
+    let marker: Partial<CorruptLockMarker>;
+    try {
+      marker = JSON.parse(raw) as Partial<CorruptLockMarker>;
+    } catch {
+      throw new CorruptLedgerError("corrupted budget fault marker (fail-closed)");
+    }
+    if (!marker.utcDate || marker.utcDate >= today) {
+      throw new CorruptLedgerError(
+        `budget ledger locked fail-closed for ${marker.utcDate ?? today}: ${marker.reason ?? "previous corruption detected"}`,
+      );
+    }
+    // 跨日后（严格新的一天）自动清除旧日故障锁
+    await rm(this.corruptMarkerPath, { force: true }).catch(() => undefined);
+  }
+
+  /** 运维显式解除当日损坏锁（需人工核验账本后调用）。 */
+  async resetCorruptLock(): Promise<void> {
+    await withFileLock(
+      `${this.ledgerPath}.lock`,
+      async () => {
+        await rm(this.corruptMarkerPath, { force: true }).catch(() => undefined);
+      },
+      this.lockOptions,
+    );
+  }
+
+  private async readDayUnlocked(today: string, nowMs: number, writeFaultMarker: boolean): Promise<DailyLedgerDay> {
+    // R02：先检查同日持久化损坏标记（即使原文件已被改名隔离，同日后续请求与重启仍拒绝）
+    await this.checkCorruptMarkerUnlocked(today);
+
     let raw: string;
     try {
       raw = await readFile(this.ledgerPath, "utf8");
@@ -128,39 +233,39 @@ export class PersistentBudgetGuard {
       throw err;
     }
 
-    let parsed: Partial<DailyLedgerDay>;
+    let parsed: unknown;
     try {
-      parsed = JSON.parse(raw) as Partial<DailyLedgerDay>;
+      parsed = JSON.parse(raw);
     } catch {
-      await rename(this.ledgerPath, `${this.ledgerPath}.corrupt-${nowMs}`).catch(() => undefined);
+      const quarantined = `${this.ledgerPath}.corrupt-${nowMs}`;
+      if (writeFaultMarker) {
+        await rename(this.ledgerPath, quarantined).catch(() => undefined);
+        await this.writeCorruptMarkerUnlocked(today, "malformed JSON in budget ledger", quarantined);
+      }
       throw new CorruptLedgerError(`corrupted budget ledger quarantined: ${this.ledgerPath}`);
     }
 
-    if (typeof parsed !== "object" || parsed === null) {
-      throw new CorruptLedgerError(`invalid budget ledger root object: ${this.ledgerPath}`);
+    if (!isValidLedgerShape(parsed)) {
+      const quarantined = `${this.ledgerPath}.corrupt-${nowMs}`;
+      if (writeFaultMarker) {
+        await rename(this.ledgerPath, quarantined).catch(() => undefined);
+        await this.writeCorruptMarkerUnlocked(today, "invalid schema in budget ledger", quarantined);
+      }
+      throw new CorruptLedgerError(`invalid budget ledger schema: ${this.ledgerPath}`);
     }
 
     if (parsed.utcDate === today) {
       const day: DailyLedgerDay = {
         utcDate: today,
-        spentUsd:
-          typeof parsed.spentUsd === "number" && Number.isFinite(parsed.spentUsd)
-            ? Math.max(0, parsed.spentUsd)
-            : 0,
-        calls:
-          typeof parsed.calls === "number" && Number.isFinite(parsed.calls)
-            ? Math.max(0, Math.floor(parsed.calls))
-            : 0,
-        inputTokens:
-          typeof parsed.inputTokens === "number" && Number.isFinite(parsed.inputTokens)
-            ? Math.max(0, Math.floor(parsed.inputTokens))
-            : 0,
-        outputTokens:
-          typeof parsed.outputTokens === "number" && Number.isFinite(parsed.outputTokens)
-            ? Math.max(0, Math.floor(parsed.outputTokens))
-            : 0,
-        bySource: parsed.bySource ?? {},
-        reservations: parsed.reservations ?? {},
+        spentUsd: parsed.spentUsd,
+        calls: parsed.calls,
+        inputTokens: parsed.inputTokens,
+        outputTokens: parsed.outputTokens,
+        bySource: { ...parsed.bySource },
+        reservations: { ...parsed.reservations },
+        committedReservationIds: Array.isArray(parsed.committedReservationIds)
+          ? parsed.committedReservationIds.filter((x): x is string => typeof x === "string")
+          : [],
         lastUpdatedAt: parsed.lastUpdatedAt ?? new Date(nowMs).toISOString(),
       };
       this.pruneExpiredReservations(day, nowMs);
@@ -253,7 +358,7 @@ export class PersistentBudgetGuard {
   ): Promise<BudgetCheckResult> {
     const today = utcDayKey(now);
     try {
-      const snapshot = await this.readDayUnlocked(today, now.getTime());
+      const snapshot = await this.readDayUnlocked(today, now.getTime(), false);
       return this.evaluateBudget(snapshot, estimatedNextUsd);
     } catch (err) {
       return {
@@ -279,7 +384,7 @@ export class PersistentBudgetGuard {
       async () => {
         let day: DailyLedgerDay;
         try {
-          day = await this.readDayUnlocked(today, nowMs);
+          day = await this.readDayUnlocked(today, nowMs, true);
         } catch (err) {
           return {
             allowed: false,
@@ -341,8 +446,28 @@ export class PersistentBudgetGuard {
     return withFileLock(
       `${this.ledgerPath}.lock`,
       async () => {
-        const day = await this.readDayUnlocked(today, nowMs);
+        const day = await this.readDayUnlocked(today, nowMs, true);
+        const committed = day.committedReservationIds ?? [];
+        const isDirect = reservationId === "__direct__";
+
+        // R03：按 reservationId 幂等结算，重复提交不二次扣费
+        if (!isDirect && committed.includes(reservationId)) {
+          return day;
+        }
+        if (!isDirect && !day.reservations[reservationId]) {
+          // 预留已释放或不存在：拒绝重复/幽灵记账
+          return day;
+        }
+
         delete day.reservations[reservationId];
+        if (!isDirect) {
+          committed.push(reservationId);
+          day.committedReservationIds =
+            committed.length > MAX_COMMITTED_IDS
+              ? committed.slice(-MAX_COMMITTED_IDS)
+              : committed;
+        }
+
         day.calls += 1;
         day.inputTokens += inTok;
         day.outputTokens += outTok;
@@ -369,7 +494,7 @@ export class PersistentBudgetGuard {
     await withFileLock(
       `${this.ledgerPath}.lock`,
       async () => {
-        const day = await this.readDayUnlocked(today, nowMs);
+        const day = await this.readDayUnlocked(today, nowMs, true);
         if (day.reservations[reservationId]) {
           delete day.reservations[reservationId];
           day.lastUpdatedAt = now.toISOString();

@@ -1,5 +1,5 @@
 /**
- * v2.5.2 · 轻量级 RSI 消融裁决原语（无多余 CLI 封装，按需在测试或研究脚本中直接调用）。
+ * v2.6.0 · 轻量级 RSI 消融裁决原语（修复 R27：原始浮点精度判定，仅展示时舍入）。
  */
 export interface AblationArmConfig {
   id: string;
@@ -65,8 +65,8 @@ export const DEFAULT_RSI_ABLATION_ARMS: readonly AblationArmConfig[] = [
     features: { hybridRecall: false, bandit: false, islands: 4 },
   },
   {
-    id: "arm-full-v252",
-    label: "Full v2.5.2 Stack",
+    id: "arm-full-v260",
+    label: "Full v2.6.0 Stack",
     description: "开启全部特性，检验叠加协同效应或过度设计负收益",
     features: { hybridRecall: true, bandit: true, islands: 4 },
   },
@@ -155,13 +155,14 @@ export async function runAblationMatrix(
       continue;
     }
 
-    const heldoutDelta = Number((obs.heldoutScore - baseline.heldoutScore).toFixed(4));
-    const costDeltaUsd = Number((obs.estimatedCostUsd - baseline.estimatedCostUsd).toFixed(6));
+    // R27 修复：使用未舍入的原始浮点差值进行阈值判定与 ROI 比值计算，仅在展示时格式化。
+    const rawHeldoutDelta = obs.heldoutScore - baseline.heldoutScore;
+    const rawCostDeltaUsd = obs.estimatedCostUsd - baseline.estimatedCostUsd;
     const roiPerDollar: number | "DOMINANT" | null =
-      heldoutDelta > 0 && costDeltaUsd <= 0
+      rawHeldoutDelta > 0 && rawCostDeltaUsd <= 0
         ? "DOMINANT"
-        : costDeltaUsd > 0
-          ? Number((heldoutDelta / costDeltaUsd).toFixed(2))
+        : rawCostDeltaUsd > 0
+          ? Number((rawHeldoutDelta / rawCostDeltaUsd).toFixed(2))
           : null;
 
     let recommendation: AblationVerdict["recommendation"];
@@ -170,25 +171,25 @@ export async function runAblationMatrix(
     if (obs.regressionRate > maxRegression) {
       recommendation = "PRUNE";
       rationale = `held-out 回归率 ${(obs.regressionRate * 100).toFixed(1)}% 超出上限 ${(maxRegression * 100).toFixed(1)}%`;
-    } else if (heldoutDelta >= minLift) {
+    } else if (rawHeldoutDelta >= minLift) {
       recommendation = "KEEP";
       rationale =
         roiPerDollar === "DOMINANT"
-          ? `held-out 提升 +${(heldoutDelta * 100).toFixed(1)}% 且成本不升反降（DOMINANT 优胜）`
-          : `held-out 提升 +${(heldoutDelta * 100).toFixed(1)}% 达到保留门槛（≥+${(minLift * 100).toFixed(1)}%）`;
-    } else if (heldoutDelta > 0 && costDeltaUsd <= 0.01) {
+          ? `held-out 提升 +${(rawHeldoutDelta * 100).toFixed(2)}% 且成本不升反降（DOMINANT 优胜）`
+          : `held-out 提升 +${(rawHeldoutDelta * 100).toFixed(2)}% 达到保留门槛（≥+${(minLift * 100).toFixed(1)}%）`;
+    } else if (rawHeldoutDelta > 0 && rawCostDeltaUsd <= 0.01) {
       recommendation = "BORDERLINE";
-      rationale = `正向微幅提升 +${(heldoutDelta * 100).toFixed(1)}% 且额外成本极低，建议扩大样本复测`;
+      rationale = `正向微幅提升 +${(rawHeldoutDelta * 100).toFixed(2)}% 且额外成本极低，建议扩大样本复测`;
     } else {
       recommendation = "PRUNE";
-      rationale = `held-out 净收益 ${(heldoutDelta * 100).toFixed(1)}% 低于门槛，建议默认关闭或裁撤`;
+      rationale = `held-out 净收益 ${(rawHeldoutDelta * 100).toFixed(2)}% 低于门槛，建议默认关闭或裁撤`;
     }
 
     verdicts.push({
       armId: obs.armId,
       baselineId: baseline.armId,
-      heldoutDelta,
-      costDeltaUsd,
+      heldoutDelta: Number(rawHeldoutDelta.toFixed(6)),
+      costDeltaUsd: Number(rawCostDeltaUsd.toFixed(6)),
       roiPerDollar,
       recommendation,
       rationale,
@@ -213,7 +214,7 @@ export async function runAblationMatrix(
       continue;
     }
     const deltaStr = v
-      ? `${v.heldoutDelta >= 0 ? "+" : ""}${(v.heldoutDelta * 100).toFixed(1)}%`
+      ? `${v.heldoutDelta >= 0 ? "+" : ""}${(v.heldoutDelta * 100).toFixed(2)}%`
       : "BASE";
     const recStr = v ? `**${v.recommendation}**` : "BASELINE";
     lines.push(

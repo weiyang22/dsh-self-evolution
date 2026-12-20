@@ -1,5 +1,5 @@
 /**
- * 事实去重（v2.5.2：委托条件感知 + 净极性奇偶性冲突分析器，保留 stripConditionalClause 兼容导出）。
+ * 事实去重（v2.6.0：委托场景一致 + 分句级极性冲突分析器，保留 stripConditionalClause 兼容导出）。
  */
 import type { EvolutionFact } from "./types.js";
 import { tokenize } from "./recall.js";

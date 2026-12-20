@@ -1,20 +1,12 @@
 /**
- * P0-2 修复单测 — 注入层的过期事实策略（v0.2.2）。
- *
- * 覆盖 buildMemorySection 的 stalePolicy：
- *  - "annotate"（默认）：行尾追加 [STALE: …]，且不被 statement 截断吃掉
- *  - "exclude"：过期事实不注入，预算让给新鲜事实
- *  - "keep" / 未提供 stalenessOf：旧行为，不标注不过滤
+ * P0-2 修复单测 — 注入层的过期事实策略（v2.6.0 · 修复 R30 未使用导入）。
  */
 import { describe, expect, it } from "vitest";
 
-import {
-  DEFAULT_INJECT_CONFIG,
-  buildMemorySection,
-} from "../src/inject.js";
+import { DEFAULT_INJECT_CONFIG, buildMemorySection } from "../src/inject.js";
 import type { Recall, RecallHit } from "../src/recall.js";
 import type { StaleStatus } from "../src/staleness.js";
-import type { EvolutionFact, EvolutionSkill } from "../src/types.js";
+import type { EvolutionFact } from "../src/types.js";
 
 type FactHit = RecallHit<EvolutionFact>;
 
@@ -34,7 +26,7 @@ function factHit(factId: string, statement: string, score = 10): FactHit {
       evidenceRefs: [],
       supersedes: [],
       hardConstraints: [],
-    } as unknown as EvolutionFact,
+    },
   };
 }
 
@@ -60,34 +52,25 @@ const STATUSES: Record<string, StaleStatus> = {
 
 describe("buildMemorySection staleness policy", () => {
   it("annotate (default) appends a visible marker after truncation", () => {
-    const out = buildMemorySection(
-      stubRecall(HITS),
-      "查询",
-      {
-        ...DEFAULT_INJECT_CONFIG,
-        maxFacts: 3,
-        maxEntryChars: 8, // statement 被截断到 8 字符
-        stalenessOf: statusMap(STATUSES),
-      },
-    );
+    const out = buildMemorySection(stubRecall(HITS), "查询", {
+      ...DEFAULT_INJECT_CONFIG,
+      maxFacts: 3,
+      maxEntryChars: 8,
+      stalenessOf: statusMap(STATUSES),
+    });
     expect(out).toContain("[STALE: evidence changed]");
     expect(out).toContain("[STALE: evidence missing]");
-    // 标记在截断之后追加：即使 statement 被截断也完整可见
     const changedLine = out.split("\n").find((l) => l.includes("subject f_changed"))!;
     expect(changedLine.endsWith("[STALE: evidence changed]")).toBe(true);
   });
 
   it("exclude drops stale facts and keeps the budget for fresh ones", () => {
-    const out = buildMemorySection(
-      stubRecall(HITS),
-      "查询",
-      {
-        ...DEFAULT_INJECT_CONFIG,
-        maxFacts: 3,
-        stalePolicy: "exclude",
-        stalenessOf: statusMap(STATUSES),
-      },
-    );
+    const out = buildMemorySection(stubRecall(HITS), "查询", {
+      ...DEFAULT_INJECT_CONFIG,
+      maxFacts: 3,
+      stalePolicy: "exclude",
+      stalenessOf: statusMap(STATUSES),
+    });
     expect(out).toContain("f_fresh".slice(7, 15));
     expect(out).not.toContain("subject f_changed");
     expect(out).not.toContain("subject f_missing");
@@ -95,23 +78,18 @@ describe("buildMemorySection staleness policy", () => {
   });
 
   it("exclude fills the budget with eligible facts beyond maxFacts", () => {
-    // 3 条过期在前、新鲜在后：exclude 后应取到后面的新鲜事实
     const hits = [
       factHit("s1", "过期一", 12),
       factHit("s2", "过期二", 11),
       factHit("ok1", "新鲜一", 10),
       factHit("ok2", "新鲜二", 9),
     ];
-    const out = buildMemorySection(
-      stubRecall(hits),
-      "查询",
-      {
-        ...DEFAULT_INJECT_CONFIG,
-        maxFacts: 2,
-        stalePolicy: "exclude",
-        stalenessOf: statusMap({ s1: "changed", s2: "missing", ok1: "fresh", ok2: "fresh" }),
-      },
-    );
+    const out = buildMemorySection(stubRecall(hits), "查询", {
+      ...DEFAULT_INJECT_CONFIG,
+      maxFacts: 2,
+      stalePolicy: "exclude",
+      stalenessOf: statusMap({ s1: "changed", s2: "missing", ok1: "fresh", ok2: "fresh" }),
+    });
     expect(out).toContain("新鲜一");
     expect(out).toContain("新鲜二");
     expect(out).not.toContain("过期一");

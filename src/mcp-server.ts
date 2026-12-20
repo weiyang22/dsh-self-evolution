@@ -1,40 +1,33 @@
 /**
- * MCP 跨宿主自然语言桥接 server（v2.5.2）：
+ * MCP 跨宿主自然语言桥接 server（v2.6.0）：
  *
- * 面向 DSH / Codex / Antigravity 的统一共享记忆边界，修复 4 项跨宿主实测断层：
- * 1. **工作区哈希严格对齐**：对 `cwd` 做 `path.resolve()` 归一化（消除 `--workspace "."` 或尾部斜杠
- *    导致的 `workspace:<hash>` 错配，三端命中同一份记忆）；
- * 2. **SQLite / File 双后端自动识别**：默认 `backend: "auto"`，检测到 `<storageRoot>/evolution.db`
- *    自动走 `SqliteStore`（WAL 并发安全，单次调用后自动 `close()` 不泄句柄），否则走 `EvolutionStore`；
- * 3. **自然语言使用引导透传**：通过 MCP `instructions` 下发自然语言记忆使用规则，宿主模型无需向用户
- *    暴露工具名、记录 ID 或哈希，直接用自然语言“记住/查询/复盘”；
- * 4. **可选 G1 受控写回（`writable: true`）**：开启后暴露 `evolution_record`，严格复用同一套
- *    `verifyEvidenceRefs(cwd, refs, { repair: true })` + `findDuplicate()` 极性冲突检测 + 审计链，
- *    让 Codex / Antigravity 也能安全沉淀经过证据校验的规则回共享库。
+ * 修复 R07 / R08 / R09：
+ * 1. R08：拒绝未知或其他工作区的 `supersedes` ID，杜绝跨工作区事实隐藏；
+ * 2. R07：与 DSH 严格共用活动事实集（visibleFacts）与显式更正跳过顺序；
+ *    `evolution_recall_facts` 默认只返回可见活动事实（不含已遗忘与墓碑）；
+ * 3. R09：绑定工作区模式下严格锁定当前工作区（显式传 `--all-workspaces` 才允许跨项目查询）；
+ *    与 `src/scope.ts` 共享 `normalizeWorkspacePath` / `workspaceExperimentIdFromPath`。
  */
 import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { workspaceExperimentId } from "./scope.js";
+import { normalizeWorkspacePath, workspaceExperimentIdFromPath } from "./scope.js";
 import type { EvolutionStore } from "./store.js";
 import type { EvidenceRef } from "./types.js";
 import { EvidenceGateError, verifyEvidenceRefs } from "./evidence-gate.js";
 import { findDuplicate } from "./dedup.js";
+import { visibleFacts } from "./recall.js";
 import { buildScopedRsiStatusPayload } from "./v250-wiring.js";
 
 export type McpStorageBackend = "auto" | "file" | "sqlite";
 
 export interface McpServerOptions {
   storageRoot: string;
-  /** 目标工作区路径（会做 path.resolve 归一化以对齐 DSH 的 workspace:<hash>）。不传则全局检索。 */
   cwd?: string;
-  /** 存储后端：auto（存在 evolution.db 自动走 sqlite，否则 file）| file | sqlite。 */
   backend?: McpStorageBackend;
-  /** 是否开放走统一 G1 证据门禁的 `evolution_record` 写入工具。默认 false（只读）。 */
   writable?: boolean;
 }
 
-/** 透传给 Codex / Antigravity / 任意 MCP 客户端的自然语言使用引导（与 DSH 插件同口径）。 */
 export function buildMcpNaturalLanguageInstructions(writable: boolean): string {
   const lines = [
     "## Self-Evolution Project Memory (Natural-Language Assistant)",
@@ -54,21 +47,17 @@ export function buildMcpNaturalLanguageInstructions(writable: boolean): string {
   return lines.join("\n");
 }
 
-/** 解析工作区路径并推导与 DSH 完全一致的 `workspace:<24hex>` 作用域 ID。 */
 export function resolveMcpWorkspaceContext(cwd?: string): {
   resolvedCwd?: string;
   experimentId?: string;
 } {
   const trimmed = cwd?.trim();
   if (!trimmed) return {};
-  const resolvedCwd = path.resolve(trimmed);
-  const experimentId = workspaceExperimentId({
-    session: { header: { cwd: resolvedCwd } },
-  } as never);
+  const resolvedCwd = normalizeWorkspacePath(trimmed);
+  const experimentId = workspaceExperimentIdFromPath(resolvedCwd);
   return { resolvedCwd, experimentId };
 }
 
-/** 根据配置或磁盘文件自动判断应打开 file 还是 sqlite 后端。 */
 export function detectMcpStorageBackend(
   storageRoot: string,
   preferred: McpStorageBackend = "auto",
@@ -78,7 +67,6 @@ export function detectMcpStorageBackend(
   return existsSync(dbPath) ? "sqlite" : "file";
 }
 
-/** 打开一次新鲜的存储句柄（自动适配 File / SQLite WAL），并在 `finally` 中安全释放。 */
 export async function withFreshMcpStore<T>(
   options: { storageRoot: string; backend?: McpStorageBackend; requireAudit: boolean },
   fn: (store: EvolutionStore, activeBackend: "file" | "sqlite") => Promise<T>,
@@ -127,8 +115,7 @@ export interface McpRecordFactResult {
 }
 
 /**
- * 跨宿主受控写入原语（严格复用 DSH G1 证据门禁 + 去重极性冲突 + 审计链）。
- * 导出为纯可测函数，供 MCP `evolution_record` 工具与单元测试共同调用。
+ * 跨宿主受控写入原语（v2.6.0：严格对齐 DSH 写入规则，修复 R07 / R08 / R09）。
  */
 export async function recordFactViaMcpGate(
   options: {
@@ -136,17 +123,42 @@ export async function recordFactViaMcpGate(
     backend?: McpStorageBackend;
     workspaceCwd: string;
     defaultExperimentId: string;
+    strictWorkspaceBinding?: boolean;
   },
   input: McpRecordFactInput,
 ): Promise<McpRecordFactResult> {
-  const workspaceRoot = path.resolve(options.workspaceCwd);
-  const expId = input.experimentId?.trim() || options.defaultExperimentId;
+  const workspaceRoot = normalizeWorkspacePath(options.workspaceCwd);
+  const requestedExp = input.experimentId?.trim();
+  const expId = options.strictWorkspaceBinding
+    ? options.defaultExperimentId
+    : requestedExp || options.defaultExperimentId;
   const source = `agent:${workspaceRoot}`;
   const refs: EvidenceRef[] = input.evidenceRefs.map((r) => ({ ...r }));
 
   return withFreshMcpStore(
     { storageRoot: options.storageRoot, backend: options.backend, requireAudit: true },
     async (store, backend) => {
+      if (
+        options.strictWorkspaceBinding &&
+        requestedExp &&
+        requestedExp !== options.defaultExperimentId
+      ) {
+        const reason = `cross-workspace write denied in bound mode (${requestedExp} != ${options.defaultExperimentId})`;
+        await store.recordRejectedFact({
+          reason,
+          source,
+          evidenceRefs: refs,
+          experimentId: options.defaultExperimentId,
+          subject: input.subject,
+        });
+        return {
+          status: "rejected",
+          backend,
+          experimentId: options.defaultExperimentId,
+          reason,
+        };
+      }
+
       if (!refs.length) {
         const reason = "at least one evidence reference is required (DSH G1 evidence gate)";
         await store.recordRejectedFact({
@@ -177,9 +189,34 @@ export async function recordFactViaMcpGate(
       }
 
       const existing = await store.listFacts({ limit: 0, experimentId: expId });
+      const existingById = new Map(existing.map((f) => [f.factId, f]));
+
+      // R08 修复：校验所有 supersedes 目标必须存在且归属当前工作区，拒绝跨项目/未知 ID
+      const explicitSupersedes = (input.supersedes ?? [])
+        .map((id) => id.trim())
+        .filter((id) => id.length > 0);
+      for (const supId of explicitSupersedes) {
+        if (!existingById.has(supId)) {
+          const reason = `supersedes target "${supId}" not found in workspace "${expId}"`;
+          await store.recordRejectedFact({
+            reason,
+            source,
+            evidenceRefs: refs,
+            experimentId: expId,
+            subject: input.subject,
+          });
+          return { status: "rejected", backend, experimentId: expId, reason };
+        }
+      }
+
+      // R07 修复：与 DSH tools.ts 共用活动事实集（跳过已遗忘/被取代及本次显式替代的目标）
+      const activeFacts = visibleFacts(existing);
+      const explicitSet = new Set(explicitSupersedes);
+      const dedupCorpus = activeFacts.filter((f) => !explicitSet.has(f.factId));
+
       const dup = findDuplicate(
         { subject: input.subject, statement: input.statement },
-        existing,
+        dedupCorpus,
       );
       if (dup.duplicate && dup.existing && !dup.polarityConflict) {
         return {
@@ -191,7 +228,7 @@ export async function recordFactViaMcpGate(
         };
       }
 
-      const supersedes = [...(input.supersedes ?? [])];
+      const supersedes = [...explicitSupersedes];
       if (dup.duplicate && dup.polarityConflict && dup.existing) {
         if (!supersedes.includes(dup.existing.factId)) {
           supersedes.push(dup.existing.factId);
@@ -319,14 +356,17 @@ export async function runEvolutionMcpServer(options: McpServerOptions): Promise<
   const writable = Boolean(options.writable);
   const { resolvedCwd, experimentId: defaultExpId } = resolveMcpWorkspaceContext(options.cwd);
 
-  // 启动预检
-  await withFreshMcpStore(
-    { storageRoot, backend, requireAudit: false },
-    async () => undefined,
-  );
+  // R09 修复：绑定工作区模式严格锁定当前工作区，禁止工具参数越权读取其他项目；
+  // 仅在宿主显式传入 `--all-workspaces`（defaultExpId === undefined）时才允许参数指定 experimentId。
+  const effectiveExpId = (argExp: unknown): string | undefined => {
+    if (defaultExpId !== undefined) return defaultExpId;
+    return typeof argExp === "string" && argExp.trim() ? argExp.trim() : undefined;
+  };
+
+  await withFreshMcpStore({ storageRoot, backend, requireAudit: false }, async () => undefined);
 
   const server = new McpServer(
-    { name: "dsh-self-evolution", version: "2.5.2" },
+    { name: "dsh-self-evolution", version: "2.6.0" },
     {
       capabilities: { tools: { listChanged: true } },
       instructions: buildMcpNaturalLanguageInstructions(writable && Boolean(resolvedCwd)),
@@ -338,12 +378,12 @@ export async function runEvolutionMcpServer(options: McpServerOptions): Promise<
     {
       title: "Evolution Search",
       description:
-        "Search project memory (verified facts & skills) by BM25 (CJK-aware). Automatically scoped to the current workspace.",
+        "Search project memory (verified facts & skills) by BM25 (CJK-aware). Strictly scoped to the bound workspace.",
       inputSchema: {
         query: z.string().describe("Free-text query"),
         experimentId: z
           .string()
-          .describe("Optional workspace experimentId override; omit for current workspace")
+          .describe("Workspace experimentId (honored only when --all-workspaces is enabled)")
           .optional(),
         scope: z.enum(["facts", "skills", "all"]).describe("Scope").optional(),
         limit: z.number().min(1).max(20).describe("Max results").optional(),
@@ -351,7 +391,7 @@ export async function runEvolutionMcpServer(options: McpServerOptions): Promise<
     },
     async (args) =>
       withFreshMcpStore({ storageRoot, backend, requireAudit: false }, async (store) => {
-        const expId = (args.experimentId as string | undefined) ?? defaultExpId;
+        const expId = effectiveExpId(args.experimentId);
         const recall = new Recall();
         const [facts, skills] = await Promise.all([
           store.listFacts({ limit: 0, experimentId: expId }),
@@ -372,7 +412,7 @@ export async function runEvolutionMcpServer(options: McpServerOptions): Promise<
     "evolution_list",
     {
       title: "Evolution List",
-      description: "List facts/skills metadata for the current workspace.",
+      description: "List active facts/skills metadata for the bound workspace.",
       inputSchema: {
         experimentId: z.string().optional(),
         kind: z.enum(["facts", "skills", "all"]).optional(),
@@ -380,11 +420,12 @@ export async function runEvolutionMcpServer(options: McpServerOptions): Promise<
     },
     async (args) =>
       withFreshMcpStore({ storageRoot, backend, requireAudit: false }, async (store) => {
-        const expId = (args.experimentId as string | undefined) ?? defaultExpId;
+        const expId = effectiveExpId(args.experimentId);
         const kind = (args.kind as string | undefined) ?? "all";
         const out: Record<string, unknown> = {};
         if (kind === "facts" || kind === "all") {
-          out.facts = (await store.listFacts({ limit: 0, experimentId: expId })).map((f) => ({
+          const allFacts = await store.listFacts({ limit: 0, experimentId: expId });
+          out.facts = visibleFacts(allFacts).map((f) => ({
             factId: f.factId,
             subject: f.subject,
             statement: f.statement.slice(0, 200),
@@ -408,12 +449,12 @@ export async function runEvolutionMcpServer(options: McpServerOptions): Promise<
     "evolution_metrics",
     {
       title: "Evolution Metrics",
-      description: "Compute M1-M6 health & isolation metrics for the current workspace.",
+      description: "Compute M1-M6 health & isolation metrics for the bound workspace.",
       inputSchema: { experimentId: z.string().optional() },
     },
     async (args) =>
       withFreshMcpStore({ storageRoot, backend, requireAudit: false }, async (store) => {
-        const expId = (args.experimentId as string | undefined) ?? defaultExpId;
+        const expId = effectiveExpId(args.experimentId);
         const [facts, skills, audit] = await Promise.all([
           store.listFacts({ limit: 0, experimentId: expId }),
           store.listSkills({ limit: 0, experimentId: expId }),
@@ -452,7 +493,8 @@ export async function runEvolutionMcpServer(options: McpServerOptions): Promise<
     "evolution_recall_facts",
     {
       title: "Evolution Recall Facts",
-      description: "List evidence-backed facts (with file path, line range & symbol) for the current workspace.",
+      description:
+        "List active, evidence-backed facts (excluding forgotten/superseded records) for the bound workspace.",
       inputSchema: {
         experimentId: z.string().optional(),
         subjectPrefix: z.string().optional(),
@@ -461,9 +503,10 @@ export async function runEvolutionMcpServer(options: McpServerOptions): Promise<
     },
     async (args) =>
       withFreshMcpStore({ storageRoot, backend, requireAudit: false }, async (store) => {
-        const expId = (args.experimentId as string | undefined) ?? defaultExpId;
+        const expId = effectiveExpId(args.experimentId);
         const prefix = ((args.subjectPrefix as string | undefined) ?? "").toLowerCase();
-        const facts = await store.listFacts({ limit: 0, experimentId: expId });
+        // R07 修复：只返回可见有效事实（排除已 forget 与被取代的旧记录）
+        const facts = visibleFacts(await store.listFacts({ limit: 0, experimentId: expId }));
         const hits = facts
           .filter((f) => (prefix ? f.subject.toLowerCase().startsWith(prefix) : true))
           .slice(0, Number(args.limit ?? 20))
@@ -498,7 +541,7 @@ export async function runEvolutionMcpServer(options: McpServerOptions): Promise<
     },
     async (args) =>
       withFreshMcpStore({ storageRoot, backend, requireAudit: false }, async (store) => {
-        const expId = (args.experimentId as string | undefined) ?? defaultExpId;
+        const expId = effectiveExpId(args.experimentId);
         const { paretoFront, lineageOf } = await import("./rsi/archive.js");
         const variants = await store.listVariants({
           limit: 0,
@@ -555,7 +598,7 @@ export async function runEvolutionMcpServer(options: McpServerOptions): Promise<
     },
     async (args) =>
       withFreshMcpStore({ storageRoot, backend, requireAudit: false }, async (store, activeBackend) => {
-        const expId = (args.experimentId as string | undefined) ?? defaultExpId;
+        const expId = effectiveExpId(args.experimentId);
         const [state, variants, recentRuns] = await Promise.all([
           store.getRsiState(expId),
           store.listVariants({ limit: 0, ...(expId ? { experimentId: expId } : {}) }),
@@ -596,7 +639,6 @@ export async function runEvolutionMcpServer(options: McpServerOptions): Promise<
       }),
   );
 
-  // 可选受控写入工具：仅在显式开启 `--writable` / `EVOLUTION_MCP_WRITABLE=true` 且绑定工作区时注册
   if (writable && resolvedCwd && defaultExpId) {
     server.registerTool(
       "evolution_record",
@@ -621,7 +663,7 @@ export async function runEvolutionMcpServer(options: McpServerOptions): Promise<
             .describe("At least one verifiable workspace evidence reference"),
           supersedes: z
             .array(z.string())
-            .describe("Optional factIds superseded by this rule")
+            .describe("Optional factIds in the current workspace superseded by this rule")
             .optional(),
         },
       },
@@ -632,6 +674,7 @@ export async function runEvolutionMcpServer(options: McpServerOptions): Promise<
             backend,
             workspaceCwd: resolvedCwd,
             defaultExperimentId: defaultExpId,
+            strictWorkspaceBinding: true,
           },
           {
             subject: String(args.subject ?? "").trim(),

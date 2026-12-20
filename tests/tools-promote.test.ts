@@ -1,39 +1,32 @@
 import { describe, expect, it, beforeEach } from "vitest";
-import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 
 import { EvolutionStore } from "../src/store.js";
 import { Recall } from "../src/recall.js";
 import { SelfModifyGate } from "../src/selfmodify.js";
-import { registerTools, type SkillsSeam, type ToolDeps } from "../src/tools.js";
-
-/**
- * Hand-rolled tool-call harness: we need a way to invoke the `execute`
- * function inside the `defineTool({ ... })` definition. Vitest doesn't
- * provide the dsh-tools testkit here, so we monkeypatch the
- * `defineTool` re-export by re-importing the tools module after stubbing.
- *
- * Strategy: spin up a tiny fake `tools.register` that captures the
- * definition and lets us pull `execute` back out.
- */
+import {
+  registerTools,
+  type SkillsSeam,
+  type ToolDeps,
+  type ToolRuntimeShape,
+} from "../src/tools.js";
 
 interface CapturedTool {
   name: string;
   execute: (args: unknown, exec?: unknown) => Promise<unknown>;
 }
 
-function fakeToolRuntime() {
+function fakeToolRuntime(): { runtime: ToolRuntimeShape; tools: CapturedTool[] } {
   const tools: CapturedTool[] = [];
-  const register = (def: { name: string; execute: (a: unknown, e?: unknown) => Promise<unknown> }) => {
-    tools.push(def);
-    return () => {};
+  const runtime: ToolRuntimeShape = {
+    register: (def) => {
+      tools.push(def as unknown as CapturedTool);
+      return () => {};
+    },
   };
-  return {
-    runtime: { register },
-    tools,
-  };
+  return { runtime, tools };
 }
 
 async function setup(extraDeps: Partial<ToolDeps> = {}) {
@@ -52,6 +45,7 @@ async function setup(extraDeps: Partial<ToolDeps> = {}) {
   const skills: SkillsSeam = {
     register(reg) {
       skillsCalls.push(reg);
+      return () => {};
     },
   };
   registerTools(runtime, { store, recall, gate, ...extraDeps }, skills);
@@ -67,13 +61,11 @@ const ev = (path: string, startLine: number, endLine: number) => ({
 
 describe("evolution_promote registers skills via ctx.skills.register", () => {
   beforeEach(async () => {
-    // Placeholder; each test sets up its own state via setup().
+    // Each test initializes its own isolated store via setup().
   });
 
   it("persists the skill and reports registered_with_ctx=true when the seam is wired", async () => {
     const { root, store, tools, skillsCalls } = await setup();
-    // Seed 3 facts with high token overlap so the promoter can build a draft
-    // via evolution_promote (which itself picks ≥3 from fact_ids arg).
     const f1 = await store.putFact({
       subject: "auth token rotation",
       statement: "rotate auth tokens every 30 days",
@@ -105,7 +97,6 @@ describe("evolution_promote registers skills via ctx.skills.register", () => {
     expect(result.schema_version).toBe("evolution.skill.v1alpha1");
     expect(result.registered_with_ctx).toBe(true);
 
-    // ctx.skills.register was actually called with the runtime skill.
     expect(skillsCalls).toHaveLength(1);
     const registered = skillsCalls[0]!;
     expect(registered.name).toMatch(/^evolution-[a-z0-9-]+$/);
@@ -126,9 +117,7 @@ describe("evolution_promote registers skills via ctx.skills.register", () => {
       evidenceRefs: [ev("l.md", 1, 1)],
     });
     const promote = tools.find((t) => t.name === "evolution_promote");
-    await expect(promote!.execute({ fact_ids: [f1.factId] })).rejects.toThrow(
-      /at least 3 facts/i,
-    );
+    await expect(promote!.execute({ fact_ids: [f1.factId] })).rejects.toThrow(/at least 3 facts/i);
     rmSync(root, { recursive: true, force: true });
   });
 
@@ -147,9 +136,7 @@ describe("evolution_promote registers skills via ctx.skills.register", () => {
     const promote = tools.find((t) => t.name === "evolution_promote");
     await promote!.execute({ fact_ids: ids });
     const audit = await store.listAudit();
-    expect(
-      audit.some((a) => a.eventType === "evolution.skill.promoted"),
-    ).toBe(true);
+    expect(audit.some((a) => a.eventType === "evolution.skill.promoted")).toBe(true);
     rmSync(root, { recursive: true, force: true });
   });
 
@@ -173,7 +160,6 @@ describe("evolution_promote registers skills via ctx.skills.register", () => {
       },
       skills,
     );
-    // seed 3 facts
     const ids: string[] = [];
     for (let i = 0; i < 3; i++) {
       const f = await store.putFact({
@@ -192,18 +178,14 @@ describe("evolution_promote registers skills via ctx.skills.register", () => {
     expect(result.eval_status).toBe("pending-eval");
     expect(enqueued).toContain(result.skill_id);
 
-    // 入库 skill 是 pending-eval
     const skill = await store.getSkill(result.skill_id);
     expect(skill?.evalStatus).toBe("pending-eval");
 
-    // recall 不可见（pending-eval 被过滤）
-    await (async () => {
-      const [facts, skillsAll] = await Promise.all([
-        store.listFacts({ limit: 0 }),
-        store.listSkills({ limit: 0 }),
-      ]);
-      recall.index(facts, skillsAll);
-    })();
+    const [facts, skillsAll] = await Promise.all([
+      store.listFacts({ limit: 0 }),
+      store.listSkills({ limit: 0 }),
+    ]);
+    recall.index(facts, skillsAll);
     const hits = recall.search({ query: "refresh strategy", scope: "skills" });
     expect(hits.skills).toHaveLength(0);
     rmSync(root, { recursive: true, force: true });
@@ -218,11 +200,7 @@ describe("evolution_promote registers skills via ctx.skills.register", () => {
     const skillsRoot = mkdtempSync(path.join(tmpdir(), "skills-root-"));
     const { runtime, tools } = fakeToolRuntime();
     const skills: SkillsSeam = { register: () => () => {} };
-    registerTools(
-      runtime,
-      { store, recall, gate, skillFilesRoot: skillsRoot },
-      skills,
-    );
+    registerTools(runtime, { store, recall, gate, skillFilesRoot: skillsRoot }, skills);
     const ids: string[] = [];
     for (let i = 0; i < 3; i++) {
       const f = await store.putFact({
@@ -238,8 +216,6 @@ describe("evolution_promote registers skills via ctx.skills.register", () => {
       skill_id: string;
       skill_file?: string;
     };
-    // pending-eval 不落盘：DSH 重启会把 ~/.dsh/skills/<name>/SKILL.md 当
-    // user skill 加载，从未通过 G2 评测的 skill 就此绕过准入。
     expect(result.skill_file).toBeUndefined();
     expect(readdirSync(skillsRoot)).toEqual([]);
     rmSync(root, { recursive: true, force: true });
@@ -247,7 +223,7 @@ describe("evolution_promote registers skills via ctx.skills.register", () => {
   });
 
   it("is idempotent: re-promoting the same cluster returns the existing skill", async () => {
-    const { store, tools } = await setup();
+    const { root, store, tools } = await setup();
     const ids: string[] = [];
     for (const subject of ["auth token rotation", "auth token refresh", "auth token expiry"]) {
       const f = await store.putFact({
@@ -268,10 +244,11 @@ describe("evolution_promote registers skills via ctx.skills.register", () => {
     expect(second.skill_id).toBe(first.skill_id);
     const all = await store.listSkills({ limit: 0 });
     expect(all).toHaveLength(1);
+    rmSync(root, { recursive: true, force: true });
   });
 
   it("rejects an incoherent cluster (subjects unrelated)", async () => {
-    const { store, tools } = await setup();
+    const { root, store, tools } = await setup();
     const ids: string[] = [];
     for (const subject of ["auth token rotation", "database migration plan", "quantum chromodynamics"]) {
       const f = await store.putFact({
@@ -283,13 +260,12 @@ describe("evolution_promote registers skills via ctx.skills.register", () => {
       ids.push(f.factId);
     }
     const promote = tools.find((t) => t.name === "evolution_promote")!;
-    await expect(promote.execute({ fact_ids: ids })).rejects.toThrow(
-      /coherent cluster/,
-    );
+    await expect(promote.execute({ fact_ids: ids })).rejects.toThrow(/coherent cluster/);
+    rmSync(root, { recursive: true, force: true });
   });
 
   it("reports missing and other-experiment fact ids in the error", async () => {
-    const { store, tools } = await setup();
+    const { root, store, tools } = await setup();
     const f = await store.putFact({
       subject: "auth token rotation",
       statement: "rotate tokens",
@@ -300,5 +276,6 @@ describe("evolution_promote registers skills via ctx.skills.register", () => {
     await expect(
       promote.execute({ fact_ids: [f.factId, "fact_missing_1", "fact_missing_2"] }),
     ).rejects.toThrow(/fact_missing_1/);
+    rmSync(root, { recursive: true, force: true });
   });
 });

@@ -1,47 +1,45 @@
 /**
- * RSILoop — 闭环主循环（DGM 两段式 + OpenEvolve MAP-Elites/迁移/artifacts +
- * ShinkaEvolve rejection sampling / FIX 模式 + clowder 写前账本与隔离区）。
+ * RSILoop — 闭环主循环（v2.6.0 · 修复 R01/R03/R12/R13/R14/R19/R24/R25）：
  *
- * 每 tick 执行（互斥串行，防并发丢代数）：
- *
- *   1. select     — 父代采样（Pareto + 子代惩罚；FIX 模式选失败变体）
- *   2. propose    — DGM 两段式（diagnose → implement）；novelty 门禁失败时
- *                   排斥父代重采样（≤ maxNoveltyAttempts 次）
- *   3. evaluate   — 级联评估（L0 → L1 TS/JS 冒烟 → L2 内容判分 → L3 独立回归）
- *   4. archive    — accepted / rejected 同权入档（public/private 指标分离 +
- *                   脱敏 artifact 回灌）
- *   5. apply      — observe（不应用）/ skill-only（快照+隔离区+账本写回）/
- *                   supervised（等待 /evolution rsi approve）
- *   6. maintain   — MAP-Elites 同格精英表 + bestVariant + 周期岛间迁移 +
- *                   硬上限修剪 + RsiRunRecord + 审计链
+ * 1. R01：移除末尾冗余 `putRsiState`，岛迁移读取原子提交返回的 `state2.generation`；
+ * 2. R03：预算预留/结算下沉到每次 `runSubagent` 模型激活边界，达上限立即拦截不再激活；
+ * 3. R12：`approve`/`rollback`/`pareto`/`lineage` 强校验当前工作区归属；
+ * 4. R13：`onApplySkill` 中止/失败时自动回滚存储记录（内容/描述/评测状态/来源），
+ *    隔离区快照使用不可覆盖的独立操作 ID；
+ * 5. R14：禁止回滚旧变体覆盖较新的已应用版本；
+ * 6. R19/R25：每轮仅加载一次任务快照，先切分 bench/heldout 再提案（留出题绝不进入提案提示），
+ *    提案、评分、归档基准证据三处复用同一快照；
+ * 7. R24：`onAfterApply` 透传 `{ skillId, experimentId, contentHash }` 按 ID 精确复评。
  */
 import type { SubagentRuntime } from "@deepseek-ai/dsh-subagent";
 import type { Agent } from "@deepseek-ai/dsh-agent";
-import { createHash, randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 
 import type { EvolutionStore } from "../store.js";
 import type { Recall } from "../recall.js";
-import type {
-  EvidenceRef,
-  EvolutionSkill,
-  EvolutionVariant,
-  RsiLoopState,
-  RsiRunRecord,
-} from "../types.js";
-import type { EvalTask } from "../g2-provider.js";
 import {
-  loadEvalTasksIfExists,
-  loadScopedEvalTasks,
-  scopedEvalTasksPath,
-  defaultEvalTasksPath,
+  DEFAULT_EXPERIMENT_ID,
+  type EvidenceRef,
+  type EvolutionSkill,
+  type EvolutionVariant,
+  type RsiLoopState,
+  type RsiRunRecord,
+} from "../types.js";
+import type { EvalTask, LoadedEvalTasksSnapshot } from "../g2-provider.js";
+import {
+  loadEvalTasksSnapshotIfExists,
+  loadScopedEvalTasksWithSource,
 } from "../g2-provider.js";
 import type { DailyBudgetGuard } from "../cost.js";
-import type { PersistentBudgetGuard } from "./budget-ledger.js";
+import { estimateTextTokens, type PersistentBudgetGuard } from "./budget-ledger.js";
 import { computeNextRsiState, guardAutonomousLlmCall } from "../v250-wiring.js";
 import { verifyEvidenceRefs } from "../evidence-gate.js";
 import type { SandboxRunner } from "./sandbox.js";
-import type { CascadeEvaluator, EvaluateInput } from "./evaluator.js";
+import {
+  splitTasksDeterministic,
+  type CascadeEvaluator,
+  type EvaluateInput,
+} from "./evaluator.js";
 import {
   assignIsland,
   bestPassedVariant,
@@ -82,26 +80,18 @@ export type RsiMode = "observe" | "skill-only" | "supervised";
 
 export interface RsiConfig {
   mode: RsiMode;
-  /** 档案容量硬上限（超出修剪最弱变体，applied/best 豁免）。默认 200。 */
   maxVariants: number;
-  /** 岛数量（MAP-Elites）。默认 3。 */
   islands: number;
-  /** 每 tick 最多提案数。默认 2。 */
   proposalsPerTick: number;
-  /** 必须严格优于父代（默认 true）。 */
   requireImprovement: boolean;
-  /** novelty 门禁阈值（默认 0.05）。 */
   noveltyThreshold: number;
-  /** 子代理 provider（与 Reflector 一致，默认 "spawn"）。 */
   provider: string;
-  /** novelty 拒绝后的排斥重采样上限（ShinkaEvolve，默认 3）。 */
   maxNoveltyAttempts?: number;
-  /** 岛间迁移间隔（每 N 代一次，OpenEvolve 默认 10）。 */
   migrationInterval?: number;
-  /** DGM 动态全量评测门槛下限（默认 0.4）。 */
   dynamicThresholdFloor?: number;
-  /** 语义灰区阈值：余弦相似度高于该值时交 LLM noveltyJudge 仲裁（默认 0.92）。 */
   semanticGrayThreshold?: number;
+  /** R19：留出集切分比例（与 CascadeEvaluator 保持一致，默认 0.3）。 */
+  heldoutRatio?: number;
 }
 
 export const DEFAULT_RSI_CONFIG: RsiConfig = {
@@ -116,7 +106,14 @@ export const DEFAULT_RSI_CONFIG: RsiConfig = {
   migrationInterval: 10,
   dynamicThresholdFloor: 0.4,
   semanticGrayThreshold: 0.92,
+  heldoutRatio: 0.3,
 };
+
+export interface AfterApplyMeta {
+  skillId?: string;
+  experimentId?: string;
+  contentHash?: string;
+}
 
 export interface RsiLoopDeps {
   store: EvolutionStore;
@@ -126,36 +123,19 @@ export interface RsiLoopDeps {
   config: RsiConfig;
   experimentId?: string;
   log?: (msg: string) => void;
-  /** 子代理运行时（有则走 LLM 两段式提案）。 */
   subagents?: SubagentRuntime;
   parent?: Agent;
   signal?: AbortSignal;
-  /** 工作区根（用于校验提案自带的 evidenceRefs；不提供则跳过提案证据门禁）。 */
   workspaceRoot?: string;
-  /**
-   * 测试/自定义提案覆盖：给 prompt，返回提案列表。
-   * 注入后跳过子代理两段式（便于确定性单测）。
-   */
   onPropose?: (prompt: string) => Promise<RsiProposal[]>;
-  /** 测试/自定义诊断覆盖（仅子代理两段式路径使用）。 */
   onDiagnose?: (prompt: string) => Promise<ProposalDiagnosis | null>;
-  /** skill-only / approve / rollback 的 runtime + SKILL.md 写回回调。 */
   onApplySkill?: (name: string, content: string, experimentId?: string) => Promise<boolean>;
-  /** 可选：embedding 语义相似度（用于 novelty 灰区预筛）。 */
   semanticSimilarity?: (a: string, b: string) => Promise<number | null>;
-  /** 可选：LLM novelty 仲裁（返回 null 表示不可用 → 宁放勿杀）。 */
   noveltyJudge?: (candidate: string, nearest: EvolutionVariant) => Promise<boolean | null>;
-  /** 可注入随机源（确定性单测）。 */
   rng?: () => number;
-  /** 按当前会话 Agent 构造 LLM 判分器（供 L2/L3 内容判分）。 */
   judgeFactory?: (agent?: Agent) => ((q: string, g: string) => Promise<number | null>) | undefined;
-  /** 写回/回滚后的钩子（刷新召回索引、触发 G2 复评）。 */
-  onAfterApply?: (name: string, agent?: Agent) => Promise<void>;
-  /**
-   * v2.4：code 变体的真实执行评估（Shadow Workspace）。
-   * 提供时 `kind === "code"` 的变体走客观执行打分（scoringMode:"execution"），
-   * 不再依赖 LLM 读代码猜分数；返回 null 时自动回退到 LLM/检索判分。
-   */
+  /** R24：透传目标技能 ID、工作区与内容哈希，按 ID 精确复评。 */
+  onAfterApply?: (name: string, agent?: Agent, meta?: AfterApplyMeta) => Promise<void>;
   codeEval?: {
     run: (input: {
       target: string;
@@ -164,13 +144,10 @@ export interface RsiLoopDeps {
       workspaceRoot?: string;
     }) => Promise<{ score: number; parentScore: number; ok: boolean; detail: string } | null>;
   };
-  /** v2.4.2 F-18：每日 LLM 预算熔断器（可选，注入后 tick 前 check、完成后记账）。 */
   budgetGuard?: DailyBudgetGuard;
-  /** v2.5.2：跨进程持久化 + 原子预留预算熔断器（优先于内存版 budgetGuard）。 */
   persistentBudgetGuard?: PersistentBudgetGuard;
 }
 
-/** 单次 tick / approve / rollback 的会话上下文（来自命令或工具调用）。 */
 export interface RsiSessionContext {
   agent?: Agent;
   experimentId?: string;
@@ -179,14 +156,11 @@ export interface RsiSessionContext {
 
 export interface TickResult {
   run: RsiRunRecord;
-  /** 本 tick 入档的变体（含 rejected，供调用方展示）。 */
   variants: EvolutionVariant[];
-  /** 停滞提示（连续 N tick 无 accepted）。 */
   stagnated: boolean;
 }
 
 export class RSILoop {
-  /** 串行互斥链：并发 tick 排队执行，杜绝 getRsiState→+1→putRsiState 竞态。 */
   private tickChain: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly deps: RsiLoopDeps) {}
@@ -197,24 +171,24 @@ export class RSILoop {
 
   private readonly rng = (): number => (this.deps.rng ?? Math.random)();
 
-  private evalTasksPath(tasksFile: string | undefined, scopeOverride?: string): string {
-    const scope = scopeOverride ?? this.deps.experimentId;
-    if (tasksFile) return tasksFile;
-    if (scope) return scopedEvalTasksPath(this.deps.store.root, scope);
-    return defaultEvalTasksPath(this.deps.store.root);
+  /** R25：单次加载任务快照（含实际命中的文件路径与 SHA-256）。 */
+  async loadTaskSnapshot(
+    tasksFile?: string,
+    scopeOverride?: string,
+  ): Promise<LoadedEvalTasksSnapshot> {
+    if (tasksFile) return loadEvalTasksSnapshotIfExists(tasksFile);
+    return loadScopedEvalTasksWithSource(
+      this.deps.store.root,
+      scopeOverride ?? this.deps.experimentId,
+      { allowGlobalFallback: true },
+    );
   }
 
-  /**
-   * 加载评测任务（per-scope 优先，空则回退全局；接线层与 tick 共用同一口径）。
-   * v2.4.2 F-10：走共享的 `loadScopedEvalTasks`，修复 scope 路径冒号
-   * （Windows 无效文件名）导致的静默回退全局。
-   */
   async loadTasks(tasksFile?: string, scopeOverride?: string): Promise<EvalTask[]> {
-    if (tasksFile) return loadEvalTasksIfExists(tasksFile);
-    return loadScopedEvalTasks(this.deps.store.root, scopeOverride ?? this.deps.experimentId);
+    const snap = await this.loadTaskSnapshot(tasksFile, scopeOverride);
+    return snap.tasks;
   }
 
-  /** 串行化入口：并发调用依次执行，不丢 generation / totalTicks。 */
   tick(tasksFile?: string, session?: RsiSessionContext): Promise<TickResult> {
     const next = this.tickChain.then(
       () => this.tickInner(tasksFile, session),
@@ -227,21 +201,26 @@ export class RSILoop {
   private async tickInner(tasksFile?: string, session?: RsiSessionContext): Promise<TickResult> {
     const t0 = Date.now();
     const startedAt = new Date(t0).toISOString();
-    // v2.5.2: 优先走跨进程原子预留门禁（防 TOCTOU + 重启不归零 + 损坏 Fail-Closed）
-    const persistentGate = this.deps.persistentBudgetGuard
-      ? await guardAutonomousLlmCall(this.deps.persistentBudgetGuard, "rsi-proposer", 0.005)
-      : undefined;
-    if (persistentGate && !persistentGate.check.allowed) {
-      this.log(`tick skipped: ${persistentGate.check.reason ?? "daily LLM budget exhausted"}`);
-      throw new Error(`RSI tick blocked by budget guard: ${persistentGate.check.reason ?? "daily LLM budget exhausted"}`);
+
+    // R03：入口前先检查当日预算是否已耗尽（具体每次模型激活在 runSubagent / judge 内独立预留与结算）
+    if (this.deps.persistentBudgetGuard) {
+      const preflight = await this.deps.persistentBudgetGuard.check(0.002);
+      if (!preflight.allowed) {
+        this.log(`tick skipped: ${preflight.reason ?? "daily LLM budget exhausted"}`);
+        throw new Error(
+          `RSI tick blocked by budget guard: ${preflight.reason ?? "daily LLM budget exhausted"}`,
+        );
+      }
+    } else if (this.deps.budgetGuard) {
+      const legacyBudget = this.deps.budgetGuard.check();
+      if (!legacyBudget.allowed) {
+        this.log(`tick skipped: ${legacyBudget.reason ?? "daily LLM budget exhausted"}`);
+        throw new Error(
+          `RSI tick blocked by budget guard: ${legacyBudget.reason ?? "daily LLM budget exhausted"}`,
+        );
+      }
     }
-    const legacyBudget = !persistentGate ? this.deps.budgetGuard?.check() : undefined;
-    if (legacyBudget && !legacyBudget.allowed) {
-      this.log(`tick skipped: ${legacyBudget.reason ?? "daily LLM budget exhausted"}`);
-      throw new Error(`RSI tick blocked by budget guard: ${legacyBudget.reason ?? "daily LLM budget exhausted"}`);
-    }
-    let committedBudget = false;
-    try {
+
     const errors: string[] = [];
     const archived: EvolutionVariant[] = [];
     let applied: string[] = [];
@@ -263,7 +242,6 @@ export class RSILoop {
     });
     const stagnated = isStagnated(recentRuns, 5);
 
-    // DGM 动态全量评测门槛：档案通过变体的第二高分（下限 dynamicThresholdFloor）。
     const passedQualities = variants
       .filter((v) => v.evalReport.passed)
       .map((v) => v.metrics.quality)
@@ -271,7 +249,6 @@ export class RSILoop {
     const secondBest = passedQualities[1] ?? passedQualities[0] ?? 0;
     const fullEvalThreshold = Math.max(cfg.dynamicThresholdFloor ?? 0.4, secondBest);
 
-    // ShinkaEvolve FIX 模式：有失败记录但无任何通过变体，或停滞且存在可修复变体。
     const rejected = variants
       .filter((v) => !v.evalReport.passed)
       .sort((a, b) => {
@@ -294,12 +271,23 @@ export class RSILoop {
     let parent = sampleParent(pool, weights, this.rng);
     let parentSkill = this.skillFromVariant(parent);
 
-    const tasks = await this.loadTasks(tasksFile, experimentId);
-    const onlineSkills = (await this.deps.store.listSkills({ limit: 0, ...(experimentId ? { experimentId } : {}) }))
+    // R19 + R25：本轮只读取一次任务快照，并在提案前先切分 bench / heldout；
+    // 提案器仅接收 bench（开发集），留出题绝不进入任何提案/诊断/修复提示。
+    const taskSnapshot = await this.loadTaskSnapshot(tasksFile, experimentId);
+    const split = splitTasksDeterministic(taskSnapshot.tasks, cfg.heldoutRatio ?? 0.3);
+    const benchTasks = split.bench;
+    const overrideTasks =
+      taskSnapshot.tasks.length > 0 ? { bench: split.bench, heldout: split.heldout } : undefined;
+
+    const onlineSkills = (
+      await this.deps.store.listSkills({
+        limit: 0,
+        ...(experimentId ? { experimentId } : {}),
+      })
+    )
       .filter((s) => (s.evalStatus ?? "verified") === "verified")
       .map((s) => ({ name: s.name, description: s.description }));
 
-    // v2.4 轨迹反思：把最近失败的类目汇总成结构化信号（而非一句自由文本）。
     const failureSummary = summarizeFailures(
       rejected.slice(0, 8).map((v) => ({
         level: v.evalReport.level,
@@ -311,7 +299,7 @@ export class RSILoop {
     const buildCtx = (p: EvolutionVariant | null): ProposalContext => ({
       parent: p,
       inspirations: sampleInspiration(variants, p, 4, this.rng),
-      tasks,
+      tasks: benchTasks,
       onlineSkills,
       objective: this.objectiveFor(p, variants, stagnated),
       stagnated,
@@ -320,11 +308,10 @@ export class RSILoop {
       failureSummary,
     });
 
-    // ── 2. propose（策略 bandit：两段式 / 直出 / crossover；FIX 模式强制）──
+    // ── 2. propose ──
     let ctx = buildCtx(parent);
     let proposals: RsiProposal[] = [];
     let proposalChars = 0;
-    // v2.4：UCB1 在多策略之间做探索-利用；crossover 需要两个已通过变体。
     const passedVariants = variants.filter((v) => v.evalReport.passed === true);
     const arms: ProposalStrategy[] = ["diagnose", "direct"];
     if (passedVariants.length >= 2) arms.push("crossover");
@@ -342,6 +329,8 @@ export class RSILoop {
         crossoverB = null;
       }
     }
+
+    let usedSubagentProposer = false;
     if (this.deps.onPropose) {
       const prompt =
         strategy === "fix" && fixTarget
@@ -352,31 +341,37 @@ export class RSILoop {
       proposals = await this.deps.onPropose(prompt);
       proposalChars = prompt.length;
     } else if (this.deps.subagents && agent) {
-      const activeAgent = agent;
+      usedSubagentProposer = true;
       const generated = await this.proposeViaSubagent(
         ctx,
-        activeAgent,
+        agent,
         strategy,
         crossoverA,
         crossoverB,
       );
       proposals = generated.proposals;
       proposalChars = generated.chars;
+      if (generated.budgetBlocked) {
+        errors.push("proposal interrupted by daily LLM budget guard");
+      }
     } else {
       errors.push("no proposer available (no subagents seam, no onPropose)");
     }
+
     proposals = proposals.slice(0, cfg.proposalsPerTick);
     proposalsCount = proposals.length;
 
-    // ── 3-5. evaluate / archive / apply（含 novelty 排斥重采样）──
+    // ── 3-5. evaluate / archive / apply ──
     const usedParents = new Set<string>();
     for (let i = 0; i < proposals.length; i++) {
       let proposal = proposals[i]!;
       try {
-        const maxAttempts = this.deps.subagents && agent && !this.deps.onPropose
-          ? Math.max(1, cfg.maxNoveltyAttempts ?? 3)
-          : 1;
+        const maxAttempts =
+          this.deps.subagents && agent && !this.deps.onPropose
+            ? Math.max(1, cfg.maxNoveltyAttempts ?? 3)
+            : 1;
         let outcomeVariant: EvolutionVariant | null = null;
+        let appliedMeta: AfterApplyMeta | undefined;
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
           const result = await this.processProposal(
             proposal,
@@ -386,12 +381,13 @@ export class RSILoop {
             ctx.inspirations,
             proposalChars,
             fullEvalThreshold,
+            taskSnapshot,
+            overrideTasks,
             workspaceRoot,
             this.deps.judgeFactory?.(agent),
             experimentId,
           );
           if (result.duplicate && attempt + 1 < maxAttempts) {
-            // ShinkaEvolve rejection sampling：换父代与灵感重新生成。
             if (parent) usedParents.add(parent.variantId);
             const nextParent = sampleParentExcluding(
               pool,
@@ -400,7 +396,6 @@ export class RSILoop {
               this.rng,
             );
             if (!nextParent || !agent) {
-              // 父代已全部试过：回退到无父代的种子提案再试一次。
               if (!agent || parent === null) break;
               parent = null;
               parentSkill = null;
@@ -412,16 +407,23 @@ export class RSILoop {
             }
             const regen = await this.proposeViaSubagent(ctx, agent);
             proposalChars += regen.chars;
+            if (regen.budgetBlocked) {
+              errors.push("novelty resampling stopped by daily LLM budget guard");
+              break;
+            }
             const nextProposal = regen.proposals[0];
             if (!nextProposal) break;
             proposal = nextProposal;
-            this.log(`novelty gate rejected candidate; resampled parent ${parent?.variantId ?? "(seed)"} (attempt ${attempt + 2})`);
+            this.log(
+              `novelty gate rejected candidate; resampled parent ${parent?.variantId ?? "(seed)"} (attempt ${attempt + 2})`,
+            );
             continue;
           }
           if (result.duplicate) {
             throw new Error("novelty gate: candidate duplicates an archived variant");
           }
           outcomeVariant = result.variant;
+          appliedMeta = result.appliedMeta;
           break;
         }
         if (!outcomeVariant) continue;
@@ -431,9 +433,15 @@ export class RSILoop {
         }
         if (outcomeVariant.status === "applied") {
           applied = [...applied, outcomeVariant.variantId];
-          await this.deps.onAfterApply?.(outcomeVariant.target, agent);
-        } else if (outcomeVariant.status === "accepted" && cfg.mode === "skill-only" && outcomeVariant.kind === "skill") {
-          errors.push(`apply failed for ${outcomeVariant.target} (variant ${outcomeVariant.variantId} kept accepted)`);
+          await this.deps.onAfterApply?.(outcomeVariant.target, agent, appliedMeta);
+        } else if (
+          outcomeVariant.status === "accepted" &&
+          cfg.mode === "skill-only" &&
+          outcomeVariant.kind === "skill"
+        ) {
+          errors.push(
+            `apply failed for ${outcomeVariant.target} (variant ${outcomeVariant.variantId} kept accepted)`,
+          );
         }
         variants = [...variants, outcomeVariant];
       } catch (err) {
@@ -441,15 +449,13 @@ export class RSILoop {
       }
     }
 
-    // ── 6. MAP-Elites / bestVariant / 岛迁移 / 修剪 / 状态与运行记录 ──
-    const nextGeneration = state.generation + 1;
+    // ── 6. MAP-Elites / bestVariant / 原子状态提交 / 岛迁移 / 修剪 / 运行记录 ──
     const allBeforeMaintain = await this.deps.store.listVariants({
       limit: 0,
       ...(experimentId ? { experimentId } : {}),
     });
     const elites = computeCellElites(allBeforeMaintain);
     const best = bestPassedVariant(allBeforeMaintain);
-    // v2.5.2: 单调 bestQuality + 幽灵 bestVariantId 清洗 + FIX 隔离 + 原子状态提交
     const computeNext = (cur: RsiLoopState): RsiLoopState =>
       computeNextRsiState({
         prevState: cur,
@@ -459,20 +465,23 @@ export class RSILoop {
         elites,
         ...(best ? { bestPassed: best } : {}),
       });
+
+    // R01 根治：仅此一次原子状态提交，彻底移除循环末尾的冗余 `putRsiState(state2)` 覆写！
     const state2 =
       typeof this.deps.store.updateRsiState === "function"
         ? await this.deps.store.updateRsiState(experimentId, computeNext)
-        : computeNext(state);
-    if (typeof this.deps.store.updateRsiState !== "function") {
-      await this.deps.store.putRsiState(state2, experimentId);
-    }
+        : await (async () => {
+            const next = computeNext(state);
+            await this.deps.store.putRsiState(next, experimentId);
+            return next;
+          })();
 
-    // 岛间迁移（OpenEvolve migrate_programs：复制精英到相邻岛）。
+    // R01 配套：迁移逻辑读取本次原子提交返回的真实 generation
     let migrated = 0;
     const plans = planIslandMigration(
       allBeforeMaintain,
       cfg.islands,
-      nextGeneration,
+      state2.generation,
       cfg.migrationInterval ?? 10,
     );
     for (const plan of plans) {
@@ -488,7 +497,7 @@ export class RSILoop {
         featureCell: s.featureCell,
         evalReport: s.evalReport,
         parentId: s.variantId,
-        generation: nextGeneration,
+        generation: state2.generation,
         source: "rsi-loop:migration",
         evidenceRefs: s.evidenceRefs,
         ...(experimentId ? { experimentId } : {}),
@@ -502,7 +511,6 @@ export class RSILoop {
     await this.pruneArchive(state2, experimentId);
 
     const finishedAt = new Date().toISOString();
-    await this.deps.store.putRsiState(state2, experimentId);
     const run: RsiRunRecord = {
       runId: `run_${Date.now().toString(36)}_${randomUUID().slice(0, 8)}`,
       ...(experimentId ? { experimentId } : {}),
@@ -521,25 +529,19 @@ export class RSILoop {
       schemaVersion: "evolution.rsi-run.v1alpha1",
     };
     await this.deps.store.putRsiRun(run);
-    // v2.5.2: 按真实字符估算 token 结算（修复 v2.4.2 record(0, 0) 永不扣 USD 的缺陷）
-    const estIn = Math.ceil(proposalChars * 0.7 / 4);
-    const estOut = Math.ceil(proposalChars * 0.3 / 4);
-    if (persistentGate) {
-      await persistentGate.commitUsage({ inputTokens: estIn, outputTokens: estOut });
-      committedBudget = true;
-    } else {
-      this.deps.budgetGuard?.record(estIn, estOut);
+
+    // 兼容旧内存版 budgetGuard（当未接入 persistentBudgetGuard 且未走 per-activation 结算时）
+    if (!this.deps.persistentBudgetGuard && this.deps.budgetGuard) {
+      const estIn = Math.ceil((proposalChars * 0.7) / 4);
+      const estOut = Math.ceil((proposalChars * 0.3) / 4);
+      this.deps.budgetGuard.record(estIn, estOut);
+    } else if (this.deps.persistentBudgetGuard && !usedSubagentProposer && proposalsCount > 0) {
+      // onPropose 测试钩子路径且未触发 subagent 时，不伪造多余 LLM 调用计数
     }
 
     return { run, variants: archived, stagnated };
-    } finally {
-      if (persistentGate && !committedBudget) {
-        await persistentGate.release();
-      }
-    }
   }
 
-  /** 父代 skill 快照：直接用 parent.payload（修复 v2.2 用在线覆盖版的漂移）。 */
   private skillFromVariant(parent: EvolutionVariant | null): EvolutionSkill | null {
     if (!parent || parent.kind !== "skill") return null;
     const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(parent.payload);
@@ -566,7 +568,6 @@ export class RSILoop {
     };
   }
 
-  /** 改进目标：停滞时强制换探索方向（接入 isStagnated，修复空转）。 */
   private objectiveFor(
     parent: EvolutionVariant | null,
     variants: EvolutionVariant[],
@@ -585,28 +586,39 @@ export class RSILoop {
       : "Improve on the parent while staying diverse from the rest of the archive (novelty matters as much as quality).";
   }
 
-  /** DGM 两段式子代理提案：diagnose → implement；FIX 模式走定向修复提示。 */
   private async proposeViaSubagent(
     ctx: ProposalContext,
     agent: Agent,
     strategy: ProposalStrategy | "fix" = "diagnose",
     crossoverA: EvolutionVariant | null = null,
     crossoverB: EvolutionVariant | null = null,
-  ): Promise<{ proposals: RsiProposal[]; chars: number }> {
+  ): Promise<{ proposals: RsiProposal[]; chars: number; budgetBlocked?: boolean }> {
     if (strategy === "fix" && ctx.fixTarget) {
       const fixPrompt = buildFixPrompt(ctx, ctx.fixTarget);
       const res = await this.runSubagent(fixPrompt, "evolution-rsi-fix", agent);
-      return { proposals: parseProposals(res.text), chars: fixPrompt.length + res.text.length };
+      return {
+        proposals: parseProposals(res.text),
+        chars: fixPrompt.length + res.text.length,
+        ...(res.budgetBlocked ? { budgetBlocked: true } : {}),
+      };
     }
     if (strategy === "crossover" && crossoverA && crossoverB) {
       const crossPrompt = buildCrossoverPrompt(ctx, crossoverA, crossoverB);
       const res = await this.runSubagent(crossPrompt, "evolution-rsi-crossover", agent);
-      return { proposals: parseProposals(res.text), chars: crossPrompt.length + res.text.length };
+      return {
+        proposals: parseProposals(res.text),
+        chars: crossPrompt.length + res.text.length,
+        ...(res.budgetBlocked ? { budgetBlocked: true } : {}),
+      };
     }
     if (strategy === "direct") {
       const directPrompt = buildProposalPrompt(ctx);
       const res = await this.runSubagent(directPrompt, "evolution-rsi-direct", agent);
-      return { proposals: parseProposals(res.text), chars: directPrompt.length + res.text.length };
+      return {
+        proposals: parseProposals(res.text),
+        chars: directPrompt.length + res.text.length,
+        ...(res.budgetBlocked ? { budgetBlocked: true } : {}),
+      };
     }
     let diagnosis: ProposalDiagnosis | null = null;
     let chars = 0;
@@ -616,22 +628,48 @@ export class RSILoop {
       const diagPrompt = buildDiagnosisPrompt(ctx);
       const diagRes = await this.runSubagent(diagPrompt, "evolution-rsi-diagnose", agent);
       chars += diagPrompt.length + diagRes.text.length;
+      if (diagRes.budgetBlocked) {
+        return { proposals: [], chars, budgetBlocked: true };
+      }
       diagnosis = parseDiagnosis(diagRes.text);
     }
     const implPrompt = buildProposalPrompt(ctx, diagnosis);
     const implRes = await this.runSubagent(implPrompt, "evolution-rsi-proposal", agent);
     chars += implPrompt.length + implRes.text.length;
-    return { proposals: parseProposals(implRes.text), chars };
+    return {
+      proposals: implRes.budgetBlocked ? [] : parseProposals(implRes.text),
+      chars,
+      ...(implRes.budgetBlocked ? { budgetBlocked: true } : {}),
+    };
   }
 
+  /**
+   * R03 根治：每次模型子代理激活均独立进行预算原子预留与输入/输出分项结算；
+   * 达上限则直接拒绝而不调用 `startActivation`；已发出调用即使后续解析失败仍保留真实计费。
+   */
   private async runSubagent(
     prompt: string,
     label: string,
     agent: Agent,
-  ): Promise<{ text: string }> {
-    const { subagents, signal, config } = this.deps;
+  ): Promise<{ text: string; budgetBlocked?: boolean }> {
+    const { subagents, signal, config, persistentBudgetGuard } = this.deps;
     if (!subagents) return { text: "" };
+
+    const inTokens = estimateTextTokens(prompt);
+    const estCostUsd = persistentBudgetGuard
+      ? Math.max(0.0001, persistentBudgetGuard.estimateCostUsd(inTokens, 512))
+      : 0.002;
+    const gate = persistentBudgetGuard
+      ? await guardAutonomousLlmCall(persistentBudgetGuard, "rsi-proposer", estCostUsd)
+      : undefined;
+    if (gate && !gate.check.allowed) {
+      this.log(`${label} blocked by budget guard: ${gate.check.reason ?? "limit reached"}`);
+      return { text: "", budgetBlocked: true };
+    }
+
     let run: Awaited<ReturnType<SubagentRuntime["startActivation"]>> | undefined;
+    let activationStarted = false;
+    let text = "";
     try {
       run = await subagents.startActivation({
         provider: config.provider,
@@ -642,13 +680,31 @@ export class RSILoop {
         delivery: "caller",
         maxDepth: 1,
       });
+      activationStarted = true;
       const result = await run.result;
-      const text = result.output
+      text = result.output
         .filter((block): block is { type: "text"; text: string } => block.type === "text")
         .map((block) => block.text)
         .join("\n");
+      if (gate) {
+        await gate.commitUsage({
+          inputTokens: inTokens,
+          outputTokens: estimateTextTokens(text),
+        });
+      }
       return { text };
     } catch (err) {
+      if (gate) {
+        if (activationStarted) {
+          // 调用已发出，按实际输入估算结算，绝不退回全部费用
+          await gate.commitUsage({
+            inputTokens: inTokens,
+            outputTokens: estimateTextTokens(text),
+          });
+        } else {
+          await gate.release();
+        }
+      }
       this.log(`${label} subagent failed: ${(err as Error).message}`);
       return { text: "" };
     } finally {
@@ -656,10 +712,6 @@ export class RSILoop {
     }
   }
 
-  /**
-   * 单个提案：diff 物化 → 校验 → novelty 门禁（含语义灰区 LLM 仲裁）→
-   * 级联评估 → 入档 →（按模式）应用。duplicate=true 触发上层重采样。
-   */
   private async processProposal(
     proposal: RsiProposal,
     parent: EvolutionVariant | null,
@@ -668,29 +720,26 @@ export class RSILoop {
     inspirations: EvolutionVariant[],
     proposalChars: number,
     fullEvalThreshold: number,
+    taskSnapshot: LoadedEvalTasksSnapshot,
+    overrideTasks: { bench: EvalTask[]; heldout: EvalTask[] } | undefined,
     workspaceRoot?: string,
     judge?: (q: string, g: string) => Promise<number | null>,
     experimentId?: string,
-  ): Promise<{ duplicate: boolean; variant: EvolutionVariant | null }> {
+  ): Promise<{ duplicate: boolean; variant: EvolutionVariant | null; appliedMeta?: AfterApplyMeta }> {
     const cfg = { ...DEFAULT_RSI_CONFIG, ...this.deps.config };
     const check = validateProposal(proposal);
     if (!check.ok) throw new Error(`invalid proposal: ${check.reason}`);
 
-    // 物化：diff → 基于父代/在线版本应用 SEARCH/REPLACE，得到完整候选内容。
     const materialized = await this.materializeProposal(proposal, parent, experimentId);
 
-    // 提案证据门禁：若提案声明了 evidenceRefs，必须过 sha256 硬校验。
     if (proposal.evidenceRefs && proposal.evidenceRefs.length > 0 && workspaceRoot) {
       await verifyEvidenceRefs(workspaceRoot, proposal.evidenceRefs);
     }
 
-    // novelty 门禁（对整个档案，含 rejected——复制已失败变异同样无意义）。
     const lexicalPass = passesNoveltyGate(materialized, archive, cfg.noveltyThreshold);
     if (!lexicalPass) {
       return { duplicate: true, variant: null };
     }
-    // 语义灰区仲裁（OpenEvolve/ShinkaEvolve）：词面过了但语义高度相似时，
-    // 交 LLM 判定是否实质不同；解析失败返回 null → 宁放勿杀。
     if (this.deps.semanticSimilarity && archive.length > 0) {
       let nearest: EvolutionVariant | null = null;
       let maxSim = 0;
@@ -707,7 +756,8 @@ export class RSILoop {
       }
     }
 
-    const evidence = await this.benchmarkEvidence(experimentId);
+    // R25：直接从本轮同一任务快照生成基准证据（包含回退全局文件的真实路径与哈希）
+    const evidence = await this.benchmarkEvidence(taskSnapshot, experimentId);
     const input: EvaluateInput = {
       kind: proposal.kind,
       target: proposal.target,
@@ -716,6 +766,7 @@ export class RSILoop {
       parentSkill,
       proposalChars,
       fullEvalThreshold,
+      ...(overrideTasks ? { overrideTasks } : {}),
       ...(judge ? { judge } : {}),
       ...(experimentId ? { experimentId } : {}),
       ...(workspaceRoot ? { workspaceRoot } : {}),
@@ -739,7 +790,11 @@ export class RSILoop {
       },
       status,
       islandId: assignIsland(
-        { kind: proposal.kind, metrics: { quality: outcome.quality, novelty, cost: outcome.cost }, target: proposal.target },
+        {
+          kind: proposal.kind,
+          metrics: { quality: outcome.quality, novelty, cost: outcome.cost },
+          target: proposal.target,
+        },
         cfg.islands,
       ),
       featureCell: featureCellOf({
@@ -748,7 +803,6 @@ export class RSILoop {
         metrics: { quality: outcome.quality, novelty, cost: outcome.cost },
       }),
       evalReport: outcome.report,
-      // public / private 指标分离（ShinkaEvolve 防 reward gaming）。
       publicMetrics: {
         quality: Number(outcome.quality.toFixed(1)),
         level: outcome.report.level,
@@ -784,9 +838,13 @@ export class RSILoop {
     });
 
     if (passed && cfg.mode === "skill-only" && proposal.kind === "skill") {
-      const ok = await this.applySkillVariant(variant);
-      if (ok) {
-        return { duplicate: false, variant: await this.deps.store.getVariant(variant.variantId) };
+      const appliedRes = await this.applySkillVariant(variant);
+      if (appliedRes.ok) {
+        return {
+          duplicate: false,
+          variant: await this.deps.store.getVariant(variant.variantId),
+          appliedMeta: appliedRes.meta,
+        };
       }
       return { duplicate: false, variant };
     }
@@ -798,7 +856,6 @@ export class RSILoop {
     return { duplicate: false, variant };
   }
 
-  /** diff → 全文物化；full → 原样返回。 */
   private async materializeProposal(
     proposal: RsiProposal,
     parent: EvolutionVariant | null,
@@ -824,14 +881,12 @@ export class RSILoop {
   }
 
   /**
-   * 写回（skill-only / approve 共用，clowder 写前账本 + 隔离区）：
-   *  1. 快照在线旧版 content/description → 写入 quarantine（可恢复）；
-   *  2. 写前账本 pending；
-   *  3. store 更新（同步 description，重置 evalStatus=pending-eval 触发 G2 复评）；
-   *  4. runtime + SKILL.md 写回——任一步失败落 aborted，**不标 applied**；
-   *  5. 全部成功落 done + variant(applied, snapshotBefore, appliedAt)。
+   * 写回（R13 修复：中止时完整回滚存储内技能状态，隔离区使用不可覆盖的独立操作 ID；
+   * R24 修复：返回被改写技能的精确 skillId/experimentId/contentHash）。
    */
-  private async applySkillVariant(variant: EvolutionVariant): Promise<boolean> {
+  private async applySkillVariant(
+    variant: EvolutionVariant,
+  ): Promise<{ ok: boolean; meta?: AfterApplyMeta }> {
     const all = await this.deps.store.listSkills({
       limit: 0,
       ...(variant.experimentId ? { experimentId: variant.experimentId } : {}),
@@ -839,25 +894,33 @@ export class RSILoop {
     const target = all.find((s) => s.name === variant.target);
     if (!target) {
       this.log(`cannot apply ${variant.variantId}: skill not found: ${variant.target}`);
-      return false;
+      return { ok: false };
     }
-    // 防 skill 名劫持：候选 frontmatter name 若存在，必须与 target 一致。
     const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(variant.payload);
     const fmName = fm ? /^name:\s*(\S+)/m.exec(fm[1] ?? "")?.[1]?.trim() : undefined;
     if (fmName && fmName !== variant.target) {
-      this.log(`refusing apply ${variant.variantId}: frontmatter name "${fmName}" != target "${variant.target}"`);
-      return false;
+      this.log(
+        `refusing apply ${variant.variantId}: frontmatter name "${fmName}" != target "${variant.target}"`,
+      );
+      return { ok: false };
     }
     const description = fm
       ? (/^description:\s*(.+)$/m.exec(fm[1] ?? "")?.[1]?.trim() ?? target.description)
       : target.description;
 
+    const prevContent = target.content;
+    const prevDescription = target.description;
+    const prevEvalStatus = target.evalStatus ?? "verified";
+    const prevSource = target.source;
+
     const ledgerId = `apply_${variant.variantId}`;
+    // R13：每次写回使用独立不可覆盖的隔离区快照 ID，保留历史现场不被重试覆写
+    const quarantineId = `quar_${variant.variantId}_${Date.now().toString(36)}_${randomUUID().slice(0, 6)}`;
     await this.deps.store.putRsiQuarantine({
-      id: variant.variantId,
+      id: quarantineId,
       skillName: target.name,
-      content: target.content,
-      description: target.description,
+      content: prevContent,
+      description: prevDescription,
       savedAt: new Date().toISOString(),
       reason: `before rsi apply ${variant.variantId}`,
     });
@@ -870,8 +933,24 @@ export class RSILoop {
       updatedAt: new Date().toISOString(),
     });
 
+    const restoreOriginalSkill = async (): Promise<void> => {
+      try {
+        await this.deps.store.updateSkillContent(target.name, {
+          content: prevContent,
+          description: prevDescription,
+          source: prevSource,
+          evalStatus: prevEvalStatus,
+          experimentId: variant.experimentId,
+        });
+      } catch (restoreErr) {
+        this.log(
+          `CRITICAL: failed to restore skill ${target.name} after abort: ${(restoreErr as Error).message}`,
+        );
+      }
+    };
+
     try {
-      await this.deps.store.updateSkillContent(target.name, {
+      const updatedSkill = await this.deps.store.updateSkillContent(target.name, {
         content: variant.payload,
         description,
         source: "rsi-loop:applied",
@@ -879,23 +958,21 @@ export class RSILoop {
         experimentId: variant.experimentId,
       });
       const ok = this.deps.onApplySkill
-        ? await this.deps.onApplySkill(
-            target.name,
-            variant.payload,
-            variant.experimentId,
-          )
+        ? await this.deps.onApplySkill(target.name, variant.payload, variant.experimentId)
         : true;
       if (!ok) {
+        // R13 根治：发布通道失败时立即恢复原技能内容、描述与 evalStatus
+        await restoreOriginalSkill();
         await this.deps.store.putRsiLedger({
           id: ledgerId,
           action: "apply-skill",
           target: target.name,
           variantId: variant.variantId,
           status: "aborted",
-          detail: "onApplySkill returned false",
+          detail: "onApplySkill returned false (store restored)",
           updatedAt: new Date().toISOString(),
         });
-        return false;
+        return { ok: false };
       }
       await this.deps.store.putRsiLedger({
         id: ledgerId,
@@ -906,13 +983,21 @@ export class RSILoop {
         updatedAt: new Date().toISOString(),
       });
       await this.deps.store.updateVariantStatus(variant.variantId, "applied", {
-        snapshotBefore: target.content,
-        descriptionBefore: target.description,
+        snapshotBefore: prevContent,
+        descriptionBefore: prevDescription,
         appliedAt: new Date().toISOString(),
       });
       this.log(`applied variant ${variant.variantId} to skill ${target.name}`);
-      return true;
+      return {
+        ok: true,
+        meta: {
+          skillId: updatedSkill.skillId,
+          experimentId: updatedSkill.experimentId,
+          contentHash: updatedSkill.contentHash,
+        },
+      };
     } catch (err) {
+      await restoreOriginalSkill();
       await this.deps.store.putRsiLedger({
         id: ledgerId,
         action: "apply-skill",
@@ -923,39 +1008,89 @@ export class RSILoop {
         updatedAt: new Date().toISOString(),
       });
       this.log(`apply ${variant.variantId} failed: ${(err as Error).message}`);
-      return false;
+      return { ok: false };
     }
   }
 
-  /** supervised 模式人工批准入口（/evolution rsi approve <variantId>）。 */
-  async approve(variantId: string, agent?: Agent): Promise<EvolutionVariant> {
+  /**
+   * supervised 模式人工批准入口（R12 强校验当前会话工作区 + R24 透传精确 skillId）。
+   */
+  async approve(
+    variantId: string,
+    agent?: Agent,
+    expectedExperimentId?: string,
+  ): Promise<EvolutionVariant> {
     const variant = await this.deps.store.getVariant(variantId);
     if (!variant) throw new Error(`variant ${variantId} not found`);
+    const scope = expectedExperimentId ?? this.deps.experimentId;
+    if (scope && (variant.experimentId ?? DEFAULT_EXPERIMENT_ID) !== scope) {
+      throw new Error(
+        `variant ${variantId} belongs to another workspace (${variant.experimentId ?? DEFAULT_EXPERIMENT_ID} != ${scope})`,
+      );
+    }
     if (variant.status !== "accepted") {
       throw new Error(`variant ${variantId} is ${variant.status}; only accepted can be approved`);
     }
     if (variant.kind !== "skill") {
       throw new Error(`only skill variants can be approved (got ${variant.kind})`);
     }
-    const ok = await this.applySkillVariant(variant);
-    if (!ok) throw new Error(`apply failed for ${variantId} (ledger recorded aborted)`);
-    await this.deps.onAfterApply?.(variant.target, agent);
+    const appliedRes = await this.applySkillVariant(variant);
+    if (!appliedRes.ok) throw new Error(`apply failed for ${variantId} (ledger recorded aborted)`);
+    await this.deps.onAfterApply?.(variant.target, agent, appliedRes.meta);
     const updated = await this.deps.store.getVariant(variantId);
     if (!updated) throw new Error(`variant ${variantId} disappeared after apply`);
     return updated;
   }
 
   /**
-   * 一键回滚（/evolution rsi rollback <variantId>）：
-   * 从 variant.snapshotBefore 恢复在线 skill 内容与 description，
-   * 恢复 evalStatus=verified，写回 runtime + SKILL.md，并落账本 rolled-back。
+   * 一键回滚（R12 校验工作区 + R14 禁止旧变体回滚覆写较新的已应用版本）。
    */
-  async rollback(variantId: string, agent?: Agent): Promise<EvolutionVariant> {
+  async rollback(
+    variantId: string,
+    agent?: Agent,
+    expectedExperimentId?: string,
+  ): Promise<EvolutionVariant> {
     const variant = await this.deps.store.getVariant(variantId);
     if (!variant) throw new Error(`variant ${variantId} not found`);
+    const scope = expectedExperimentId ?? this.deps.experimentId;
+    if (scope && (variant.experimentId ?? DEFAULT_EXPERIMENT_ID) !== scope) {
+      throw new Error(
+        `variant ${variantId} belongs to another workspace (${variant.experimentId ?? DEFAULT_EXPERIMENT_ID} != ${scope})`,
+      );
+    }
     if (variant.kind !== "skill" || variant.snapshotBefore === undefined) {
       throw new Error(`variant ${variantId} has no pre-apply snapshot to roll back`);
     }
+    // R14 根治：仅允许回滚当前正生效的最新已应用变体，拒绝过期或重复回滚
+    if (variant.status !== "applied") {
+      throw new Error(`variant ${variantId} is ${variant.status}; only an applied variant can be rolled back`);
+    }
+    const scopedSkills = await this.deps.store.listSkills({
+      limit: 0,
+      ...(variant.experimentId ? { experimentId: variant.experimentId } : {}),
+    });
+    const currentSkill = scopedSkills.find((s) => s.name === variant.target);
+    if (!currentSkill) {
+      throw new Error(`skill ${variant.target} not found for rollback`);
+    }
+    if (currentSkill.content !== variant.payload) {
+      throw new Error(
+        `refusing stale rollback of ${variantId}: current skill content no longer matches this variant`,
+      );
+    }
+    const scopedVariants = await this.deps.store.listVariants({
+      limit: 0,
+      ...(variant.experimentId ? { experimentId: variant.experimentId } : {}),
+    });
+    const appliedForTarget = scopedVariants
+      .filter((v) => v.kind === "skill" && v.target === variant.target && v.status === "applied")
+      .sort((a, b) => (b.appliedAt ?? b.createdAt).localeCompare(a.appliedAt ?? a.createdAt));
+    if (appliedForTarget.length > 0 && appliedForTarget[0]!.variantId !== variant.variantId) {
+      throw new Error(
+        `refusing stale rollback of ${variantId}: newer variant ${appliedForTarget[0]!.variantId} is currently applied`,
+      );
+    }
+
     const ledgerId = `rollback_${variantId}`;
     await this.deps.store.putRsiLedger({
       id: ledgerId,
@@ -965,7 +1100,7 @@ export class RSILoop {
       status: "pending",
       updatedAt: new Date().toISOString(),
     });
-    await this.deps.store.updateSkillContent(variant.target, {
+    const restoredSkill = await this.deps.store.updateSkillContent(variant.target, {
       content: variant.snapshotBefore,
       ...(variant.descriptionBefore !== undefined ? { description: variant.descriptionBefore } : {}),
       source: "rsi-loop:rollback",
@@ -973,13 +1108,17 @@ export class RSILoop {
       experimentId: variant.experimentId,
     });
     const ok = this.deps.onApplySkill
-      ? await this.deps.onApplySkill(
-          variant.target,
-          variant.snapshotBefore,
-          variant.experimentId,
-        )
+      ? await this.deps.onApplySkill(variant.target, variant.snapshotBefore, variant.experimentId)
       : true;
     if (!ok) {
+      // 回滚通道失败也恢复至回滚前状态
+      await this.deps.store.updateSkillContent(variant.target, {
+        content: currentSkill.content,
+        description: currentSkill.description,
+        source: currentSkill.source,
+        evalStatus: currentSkill.evalStatus ?? "verified",
+        experimentId: variant.experimentId,
+      });
       await this.deps.store.putRsiLedger({
         id: ledgerId,
         action: "rollback-skill",
@@ -999,31 +1138,37 @@ export class RSILoop {
       status: "rolled-back",
       updatedAt: new Date().toISOString(),
     });
-    await this.deps.onAfterApply?.(variant.target, agent);
+    await this.deps.onAfterApply?.(variant.target, agent, {
+      skillId: restoredSkill.skillId,
+      experimentId: restoredSkill.experimentId,
+      contentHash: restoredSkill.contentHash,
+    });
     return this.deps.store.updateVariantStatus(variantId, "accepted");
   }
 
-  /** 评测任务文件的证据引用（path + sha256）。 */
-  private async benchmarkEvidence(experimentId?: string): Promise<EvidenceRef[]> {
-    const file = this.evalTasksPath(undefined, experimentId);
-    try {
-      const content = await readFile(file, "utf-8");
-      const sha256 = "sha256:" + createHash("sha256").update(content).digest("hex");
-      return [
-        {
-          path: file,
-          startLine: 1,
-          endLine: Math.max(1, content.split("\n").length),
-          sha256,
-          symbol: "rsi-benchmark-tasks",
-        },
-      ];
-    } catch {
-      return [];
-    }
+  /** R25：直接复用本轮任务快照的实际路径与哈希，全局回退时不再丢基准证据。 */
+  private async benchmarkEvidence(
+    taskSnapshot: LoadedEvalTasksSnapshot,
+    experimentId?: string,
+  ): Promise<EvidenceRef[]> {
+    const snap =
+      taskSnapshot.sourcePath && taskSnapshot.sha256
+        ? taskSnapshot
+        : await loadScopedEvalTasksWithSource(this.deps.store.root, experimentId, {
+            allowGlobalFallback: true,
+          });
+    if (!snap.sourcePath || !snap.sha256) return [];
+    return [
+      {
+        path: snap.sourcePath,
+        startLine: 1,
+        endLine: snap.lineCount ?? 1,
+        sha256: snap.sha256,
+        symbol: "rsi-benchmark-tasks",
+      },
+    ];
   }
 
-  /** 容量修剪：委托纯函数 selectPruneVictims（修复 v2.2 修剪死锁与死代码）。 */
   private async pruneArchive(state: RsiLoopState, experimentId?: string): Promise<void> {
     const cap = this.deps.config.maxVariants;
     const all = await this.deps.store.listVariants({
@@ -1037,24 +1182,27 @@ export class RSILoop {
     }
   }
 
-  /** 查询：Pareto 前沿（供命令层）。 */
-  async pareto(variants?: EvolutionVariant[]): Promise<EvolutionVariant[]> {
+  async pareto(variants?: EvolutionVariant[], experimentId?: string): Promise<EvolutionVariant[]> {
+    const scope = experimentId ?? this.deps.experimentId;
     const list =
       variants ??
       (await this.deps.store.listVariants({
         limit: 0,
-        experimentId: this.deps.experimentId,
+        ...(scope ? { experimentId: scope } : {}),
       }));
     return paretoFront(list);
   }
 
-  /** 查询：某变体的谱系（供命令层）。 */
-  async lineage(variantId: string): Promise<EvolutionVariant[]> {
+  async lineage(variantId: string, experimentId?: string): Promise<EvolutionVariant[]> {
+    const scope = experimentId ?? this.deps.experimentId;
     const v = await this.deps.store.getVariant(variantId);
     if (!v) return [];
+    if (scope && (v.experimentId ?? DEFAULT_EXPERIMENT_ID) !== scope) {
+      return [];
+    }
     const all = await this.deps.store.listVariants({
       limit: 0,
-      experimentId: this.deps.experimentId,
+      ...(scope ? { experimentId: scope } : {}),
     });
     return lineageOf(v, new Map(all.map((x) => [x.variantId, x])));
   }

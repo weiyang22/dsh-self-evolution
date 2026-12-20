@@ -1,10 +1,5 @@
 /**
- * v0.4.1 修复回归测试（dsv4.1 检视意见第一批 + 第二批）：
- *  1. BM25 df 预计算后打分语义不变；
- *  2. 墓碑 / 被取代事实不进召回索引（forget 真正生效）；
- *  3. 行区间哈希：引用行未变不误标 STALE（旧整文件口径仍兼容）；
- *  4. supersedes_fact_id 修正路径（record 工具级）；
- *  5. promote 证据复验 + pending-eval 不落 SKILL.md。
+ * v0.4.1 修复回归测试（v2.6.0 · 修复 R30 测试类型诊断）。
  */
 import { describe, expect, it } from "vitest";
 import { mkdtemp, rm, writeFile, readFile } from "node:fs/promises";
@@ -15,17 +10,13 @@ import { createHash } from "node:crypto";
 
 import { Recall, visibleFacts } from "../src/recall.js";
 import { verifyEvidenceRefs } from "../src/evidence-gate.js";
-import {
-  computeFactStaleness,
-  StalenessIndex,
-} from "../src/staleness.js";
+import { computeFactStaleness, StalenessIndex } from "../src/staleness.js";
 import { EvolutionStore } from "../src/store.js";
 import { SelfModifyGate } from "../src/selfmodify.js";
-import { registerTools, type SkillsSeam, type ToolDeps } from "../src/tools.js";
+import { registerTools, type ToolDeps, type ToolRuntimeShape } from "../src/tools.js";
 import type { EvolutionFact, EvidenceRef } from "../src/types.js";
 
-const shaOf = (s: string | Buffer) =>
-  createHash("sha256").update(s).digest("hex");
+const shaOf = (s: string | Buffer) => createHash("sha256").update(s).digest("hex");
 
 function fact(partial: Partial<EvolutionFact> & { factId: string }): EvolutionFact {
   return {
@@ -42,6 +33,23 @@ function fact(partial: Partial<EvolutionFact> & { factId: string }): EvolutionFa
     hardConstraints: [],
     ...partial,
   };
+}
+
+interface CapturedTool {
+  name: string;
+  execute: (a: unknown, e?: unknown) => Promise<unknown>;
+}
+
+function captureTools(deps: ToolDeps): CapturedTool[] {
+  const captured: CapturedTool[] = [];
+  const runtime: ToolRuntimeShape = {
+    register: (def) => {
+      captured.push(def as unknown as CapturedTool);
+      return () => {};
+    },
+  };
+  registerTools(runtime, deps);
+  return captured;
 }
 
 describe("recall: tombstoned / superseded facts leave the index", () => {
@@ -99,9 +107,7 @@ describe("evidence: range hash with legacy whole-file compatibility", () => {
       const content = ["l1", "l2", "l3", "l4"].join("\n") + "\n";
       await writeFile(path.join(root, "a.md"), content);
       const rangeHash = shaOf("l1\nl2\nl3");
-      const refs: EvidenceRef[] = [
-        { path: "a.md", startLine: 1, endLine: 3, sha256: rangeHash },
-      ];
+      const refs: EvidenceRef[] = [{ path: "a.md", startLine: 1, endLine: 3, sha256: rangeHash }];
       const results = await verifyEvidenceRefs(root, refs);
       expect(results[0]!.ok).toBe(true);
       expect(results[0]!.mode).toBe("range");
@@ -135,9 +141,7 @@ describe("evidence: range hash with legacy whole-file compatibility", () => {
         { path: "a.md", startLine: 1, endLine: 1, sha256: "1".repeat(64) },
         { path: "b.md", startLine: 1, endLine: 1, sha256: "2".repeat(64) },
       ];
-      await expect(verifyEvidenceRefs(root, refs)).rejects.toThrow(
-        /a\.md.*b\.md/s,
-      );
+      await expect(verifyEvidenceRefs(root, refs)).rejects.toThrow(/a\.md.*b\.md/s);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -154,27 +158,20 @@ describe("staleness: range-aware, memoized", () => {
       const f = fact({
         factId: "f1",
         source: `agent:${root}`,
-        evidenceRefs: [
-          { path: "code.ts", startLine: 1, endLine: 2, sha256: rangeHash },
-        ],
+        evidenceRefs: [{ path: "code.ts", startLine: 1, endLine: 2, sha256: rangeHash }],
       });
-      // 未引用行（第 4 行）被编辑 → 区间哈希不变 → fresh（旧实现误标 changed）
       await writeFile(file, ["a", "b", "c", "EDITED"].join("\n") + "\n");
       let entry = await computeFactStaleness(f);
       expect(entry.status).toBe("fresh");
-      // 引用行被编辑 → changed
       await writeFile(file, ["a", "CHANGED", "c", "EDITED"].join("\n") + "\n");
       entry = await computeFactStaleness(f);
       expect(entry.status).toBe("changed");
       expect(entry.brokenRef?.reason).toBe("sha256 mismatch");
-      // 旧口径整文件哈希仍然兼容
       await writeFile(file, "legacy\n");
       const legacy = fact({
         factId: "f2",
         source: `agent:${root}`,
-        evidenceRefs: [
-          { path: "code.ts", startLine: 1, endLine: 1, sha256: shaOf("legacy\n") },
-        ],
+        evidenceRefs: [{ path: "code.ts", startLine: 1, endLine: 1, sha256: shaOf("legacy\n") }],
       });
       expect((await computeFactStaleness(legacy)).status).toBe("fresh");
     } finally {
@@ -193,15 +190,12 @@ describe("staleness: range-aware, memoized", () => {
         subject: "s",
         statement: "st",
         source: `agent:${root}`,
-        evidenceRefs: [
-          { path: "a.md", startLine: 1, endLine: 1, sha256: shaOf(bytes) },
-        ],
+        evidenceRefs: [{ path: "a.md", startLine: 1, endLine: 1, sha256: shaOf(bytes) }],
       });
       const idx = new StalenessIndex();
       await idx.refreshFromStore(store);
       const factId = (await store.listFacts({ limit: 1 }))[0]!.factId;
       expect(idx.get(factId)?.status).toBe("fresh");
-      // 二次刷新走记忆化（只 stat），结果一致；改文件后再刷新 → changed
       await idx.refreshFromStore(store);
       expect(idx.get(factId)?.status).toBe("fresh");
       await writeFile(path.join(root, "a.md"), "changed\n");
@@ -222,39 +216,18 @@ describe("record tool: supersedes_fact_id correction path", () => {
       await store.init();
       const recall = new Recall();
       const gate = new SelfModifyGate(store);
-      const { runtime, tools } = {
-        runtime: {
-          register: () => () => {},
-        },
-        tools: [] as Array<{ name: string; execute: (a: unknown, e?: unknown) => Promise<unknown> }>,
-      };
-      const captured: Array<{ name: string; execute: (a: unknown, e?: unknown) => Promise<unknown> }> = [];
-      registerTools(
-        { register: (def: { name: string; execute: (a: unknown, e?: unknown) => Promise<unknown> }) => {
-          captured.push(def);
-          return () => {};
-        } },
-        { store, recall, gate } as ToolDeps,
-      );
+      const captured = captureTools({ store, recall, gate });
       const record = captured.find((t) => t.name === "evolution_record")!;
       await writeFile(path.join(ws, "notes.md"), "old claim\nnew claim\n");
       const bytes = await readFile(path.join(ws, "notes.md"));
-
-      const fakeAgent = {
-        id: "agent-test",
-        session: { header: { cwd: ws } },
-        ctx: { get: () => undefined },
-      };
 
       const oldFact = (await record.execute(
         {
           subject: "build command",
           statement: "old claim",
-          evidence_refs: [
-            { path: "notes.md", start_line: 1, end_line: 1, sha256: shaOf(bytes) },
-          ],
+          evidence_refs: [{ path: "notes.md", start_line: 1, end_line: 1, sha256: shaOf(bytes) }],
         },
-        { agent: fakeAgent },
+        { agent: fakeAgent(ws) },
       )) as { fact_id: string };
 
       const newFact = (await record.execute(
@@ -262,18 +235,15 @@ describe("record tool: supersedes_fact_id correction path", () => {
           subject: "build command",
           statement: "new claim",
           supersedes_fact_id: oldFact.fact_id,
-          evidence_refs: [
-            { path: "notes.md", start_line: 2, end_line: 2, sha256: shaOf(bytes) },
-          ],
+          evidence_refs: [{ path: "notes.md", start_line: 2, end_line: 2, sha256: shaOf(bytes) }],
         },
-        { agent: fakeAgent },
+        { agent: fakeAgent(ws) },
       )) as { fact_id: string };
 
       expect(newFact.fact_id).not.toBe(oldFact.fact_id);
       const stored = await store.getFact(newFact.fact_id);
       expect(stored?.supersedes).toEqual([oldFact.fact_id]);
 
-      // 旧事实不再被召回（被取代），新事实可召回
       const [facts, skills] = await Promise.all([
         store.listFacts({ limit: 0 }),
         store.listSkills({ limit: 0 }),
@@ -299,14 +269,7 @@ describe("promote: evidence re-verification + pending-eval disk gating", () => {
       await store.init();
       const recall = new Recall();
       const gate = new SelfModifyGate(store);
-      const captured: Array<{ name: string; execute: (a: unknown, e?: unknown) => Promise<unknown> }> = [];
-      registerTools(
-        { register: (def: { name: string; execute: (a: unknown, e?: unknown) => Promise<unknown> }) => {
-          captured.push(def);
-          return () => {};
-        } },
-        { store, recall, gate } as ToolDeps,
-      );
+      const captured = captureTools({ store, recall, gate });
       const record = captured.find((t) => t.name === "evolution_record")!;
       const promote = captured.find((t) => t.name === "evolution_promote")!;
       for (const [i, stmt] of ["one", "two", "three"].entries()) {
@@ -317,19 +280,16 @@ describe("promote: evidence re-verification + pending-eval disk gating", () => {
           {
             subject: `auth token ${stmt}`,
             statement: stmt,
-            evidence_refs: [
-              { path: file, start_line: 1, end_line: 1, sha256: shaOf(bytes) },
-            ],
+            evidence_refs: [{ path: file, start_line: 1, end_line: 1, sha256: shaOf(bytes) }],
           },
           { agent: fakeAgent(ws) },
         );
       }
-      // 记录后文件被编辑 → promote 的当场复验必须拒绝（最高信任产物）
       await writeFile(path.join(ws, "2.md"), "tampered\n");
       const ids = (await store.listFacts({ limit: 0 })).map((f) => f.factId);
-      await expect(
-        promote.execute({ fact_ids: ids }, { agent: fakeAgent(ws) }),
-      ).rejects.toThrow(/evidence gate/);
+      await expect(promote.execute({ fact_ids: ids }, { agent: fakeAgent(ws) })).rejects.toThrow(
+        /evidence gate/,
+      );
     } finally {
       rmSync(root, { recursive: true, force: true });
       rmSync(ws, { recursive: true, force: true });
@@ -345,14 +305,7 @@ describe("promote: evidence re-verification + pending-eval disk gating", () => {
       await store.init();
       const recall = new Recall();
       const gate = new SelfModifyGate(store);
-      const captured: Array<{ name: string; execute: (a: unknown, e?: unknown) => Promise<unknown> }> = [];
-      registerTools(
-        { register: (def: { name: string; execute: (a: unknown, e?: unknown) => Promise<unknown> }) => {
-          captured.push(def);
-          return () => {};
-        } },
-        { store, recall, gate, skillFilesRoot: skillsRoot } as ToolDeps,
-      );
+      const captured = captureTools({ store, recall, gate, skillFilesRoot: skillsRoot });
       const record = captured.find((t) => t.name === "evolution_record")!;
       const promote = captured.find((t) => t.name === "evolution_promote")!;
       for (const [i, stmt] of ["one", "two", "three"].entries()) {
@@ -363,9 +316,7 @@ describe("promote: evidence re-verification + pending-eval disk gating", () => {
           {
             subject: `auth token ${stmt}`,
             statement: stmt,
-            evidence_refs: [
-              { path: file, start_line: 1, end_line: 1, sha256: shaOf(bytes) },
-            ],
+            evidence_refs: [{ path: file, start_line: 1, end_line: 1, sha256: shaOf(bytes) }],
           },
           { agent: fakeAgent(ws) },
         );
@@ -376,7 +327,6 @@ describe("promote: evidence re-verification + pending-eval disk gating", () => {
         { agent: fakeAgent(ws) },
       )) as { skill_id: string; skill_file?: string };
       expect(result.skill_id).toMatch(/^skill_/);
-      // pending-eval 不落盘（磁盘通道只对 verified 开放）
       expect(result.skill_file).toBeUndefined();
       expect(readdirSync(skillsRoot)).toEqual([]);
     } finally {

@@ -1,4 +1,4 @@
-import { describe, expect, it, beforeEach } from "vitest";
+import { describe, expect, it } from "vitest";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -6,16 +6,14 @@ import path from "node:path";
 import { EvolutionStore } from "../src/store.js";
 import { Promoter } from "../src/promoter.js";
 
-const ev = (
-  path: string,
-  startLine: number,
-  endLine: number,
-) => ({ path, startLine, endLine, sha256: "a".repeat(64) });
+const ev = (path: string, startLine: number, endLine: number) => ({
+  path,
+  startLine,
+  endLine,
+  sha256: "a".repeat(64),
+});
 
-async function makeFacts(
-  store: EvolutionStore,
-  subjects: string[],
-): Promise<void> {
+async function makeFacts(store: EvolutionStore, subjects: string[]): Promise<void> {
   for (let i = 0; i < subjects.length; i++) {
     await store.putFact({
       subject: subjects[i]!,
@@ -40,10 +38,7 @@ describe("Promoter.findClusters", () => {
     const promoter = new Promoter();
     const facts = await store.listFacts({ limit: 0 });
     const clusters = promoter.findClusters(facts);
-    // auth-* cluster has 3 facts; logging-* alone should not (only 1).
-    const authCluster = clusters.find((c) =>
-      c.every((f) => f.subject.startsWith("auth token")),
-    );
+    const authCluster = clusters.find((c) => c.every((f) => f.subject.startsWith("auth token")));
     expect(authCluster).toBeDefined();
     expect(authCluster!.length).toBe(3);
     await rm(root, { recursive: true, force: true });
@@ -70,7 +65,6 @@ describe("Promoter.draftFromCluster", () => {
     const root = await mkdtemp(path.join(tmpdir(), "prom-"));
     const store = new EvolutionStore(root);
     await store.init();
-    // Use subjects with high token overlap (Jaccard ≥ 0.5).
     await makeFacts(store, [
       "auth token rotation",
       "auth token refresh",
@@ -89,4 +83,3 @@ describe("Promoter.draftFromCluster", () => {
     await rm(root, { recursive: true, force: true });
   });
 });
-

@@ -1,5 +1,5 @@
 /**
- * v2.5.2 · 统一接线适配层（预算原子预留 + 单调状态合并 + 作用域状态载荷）。
+ * v2.6.0 · 统一接线适配层（幂等预算门禁 + 单调状态合并 + 作用域状态载荷）。
  */
 import type { EvolutionVariant, RsiLoopState, RsiRunRecord } from "./types.js";
 import type { ProposalStrategy } from "./rsi/bandit.js";
@@ -25,9 +25,12 @@ export async function guardAutonomousLlmCall(
 ): Promise<AutonomousCallGate> {
   const check = await guard.tryReserve(source, estimatedNextUsd);
   const resId = check.reservationId;
+  let settled = false;
   return {
     check,
     commitUsage: async (usage) => {
+      if (settled) return;
+      settled = true;
       if (resId) {
         await guard.commitReservation(resId, { source, ...usage });
       } else {
@@ -35,6 +38,8 @@ export async function guardAutonomousLlmCall(
       }
     },
     release: async () => {
+      if (settled) return;
+      settled = true;
       if (resId) {
         await guard.releaseReservation(resId);
       }

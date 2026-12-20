@@ -1,44 +1,15 @@
 /**
- * M 度量环 + G2 provider 单测。
- *
- * 覆盖：
- *  1. computeMetrics 六项（有/无输入两态）
- *  2. M2 从 audit recorded/rejected 计算
- *  3. M6 从 token 采样计算
- *  4. evaluateSkillAgainstTasks 注入/无注入命中质量
- *  5. loadEvalTasks 解析
+ * M 度量环 + G2 provider 单测（v2.6.0 · 修复 R30 测试类型诊断）。
  */
 import { afterEach, describe, expect, it } from "vitest";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import {
-  computeMetrics,
-  renderMetrics,
-  type MetricsInput,
-} from "../src/metrics.js";
-import {
-  evaluateSkillAgainstTasks,
-  loadEvalTasks,
-  type EvalTask,
-} from "../src/g2-provider.js";
+import { computeMetrics, renderMetrics, type MetricsInput } from "../src/metrics.js";
+import { evaluateSkillAgainstTasks, loadEvalTasks, type EvalTask } from "../src/g2-provider.js";
 import { Recall } from "../src/recall.js";
-import type { EvolutionFact, EvolutionSkill } from "../src/types.js";
-
-const fact = (id: string, subject: string): EvolutionFact => ({
-  factId: id,
-  subject,
-  statement: `statement about ${subject}`,
-  tags: [],
-  schemaVersion: "evolution.fact.v1alpha1",
-  contentHash: "sha256:" + "f".repeat(64),
-  source: "user:local",
-  createdAt: new Date().toISOString(),
-  evidenceRefs: [{ path: "x.md", startLine: 1, endLine: 2, sha256: "a".repeat(64) }],
-  supersedes: [],
-  hardConstraints: ["no_violation_of_protected_paths"],
-});
+import type { EvolutionSkill } from "../src/types.js";
 
 const skill = (
   id: string,
@@ -56,6 +27,7 @@ const skill = (
   sourceFactIds: ["fact_1"],
   createdAt: new Date().toISOString(),
   evidenceRefs: [{ path: "y.md", startLine: 1, endLine: 2, sha256: "a".repeat(64) }],
+  hardConstraints: ["no_violation_of_protected_paths"],
   ...(evalStatus ? { evalStatus } : {}),
 });
 
@@ -71,7 +43,6 @@ describe("computeMetrics", () => {
     expect(ms).toHaveLength(6);
     expect(ms.map((m) => m.id)).toEqual(["M1", "M2", "M3", "M4", "M5", "M6"]);
     for (const m of ms) {
-      // M4 是规则确定性指标（隔离测试保证），无样本也 pass=true；其余无样本 → null
       if (m.id === "M4") {
         expect(m.pass).toBe(true);
       } else {
@@ -91,7 +62,7 @@ describe("computeMetrics", () => {
       ],
     });
     const m2 = ms.find((m) => m.id === "M2")!;
-    expect(m2.value).toBe(66.7); // 2/3
+    expect(m2.value).toBe(66.7);
     expect(m2.pass).toBe(false);
   });
 
@@ -103,7 +74,6 @@ describe("computeMetrics", () => {
         { eventType: "evolution.fact.rejected", occurredAt: "t2" },
       ],
     });
-    // 只有 recorded + rejected 才算分母；这里 1 recorded / 1 rejected = 50%
     const m2 = ms.find((m) => m.id === "M2")!;
     expect(m2.value).toBe(50);
   });
@@ -115,7 +85,7 @@ describe("computeMetrics", () => {
         skill("s1", "a", "verified"),
         skill("s2", "b", "pending-eval"),
         skill("s3", "c", "tombstoned"),
-        skill("s4", "d"), // undefined = verified
+        skill("s4", "d"),
       ],
     });
     const m3 = ms.find((m) => m.id === "M3")!;
@@ -133,7 +103,7 @@ describe("computeMetrics", () => {
       ],
     });
     const m6 = ms.find((m) => m.id === "M6")!;
-    expect(m6.value).toBe(5); // 300/6000
+    expect(m6.value).toBe(5);
     expect(m6.pass).toBe(true);
   });
 
@@ -146,7 +116,7 @@ describe("computeMetrics", () => {
       ],
     });
     const m1 = ms.find((m) => m.id === "M1")!;
-    expect(m1.value).toBe(75); // 6/8
+    expect(m1.value).toBe(75);
     expect(m1.pass).toBe(false);
   });
 
@@ -192,7 +162,7 @@ describe("G2 provider", () => {
     const tasks: EvalTask[] = [
       { id: "T1", query: "评审调用链证据", expected_behavior: "inject-helpful" },
       { id: "C1", query: "观测指标结构", expected_behavior: "inject-helpful" },
-      { id: "U1", query: "无关主题", expected_behavior: "no-inject-correct" }, // 跳过
+      { id: "U1", query: "无关主题", expected_behavior: "no-inject-correct" },
     ];
     const makeIndex = (include: boolean) => {
       const r = new Recall();
@@ -200,7 +170,6 @@ describe("G2 provider", () => {
       return r;
     };
     const results = evaluateSkillAgainstTasks(target, tasks, makeIndex);
-    // T1 命中 target → 1.0；C1 未命中 target → 0；U1 被跳过
     expect(results).toHaveLength(2);
     const t1 = results.find((r) => r.taskId === "T1")!;
     expect(t1.injectedScore).toBe(1.0);
@@ -222,10 +191,8 @@ describe("G2 provider", () => {
     };
     const results = evaluateSkillAgainstTasks(target, tasks, makeIndex);
     const t1 = results.find((r) => r.taskId === "T1")!;
-    // 目标任务 query：无注入时没有相关替代 → 基线 0，严格改进成立
     expect(t1.baselineScore).toBe(0);
     const c1 = results.find((r) => r.taskId === "C1")!;
-    // 对照任务 query：other 是真正相关的替代 → 基线 0.5，未命中即回归
     expect(c1.baselineScore).toBe(0.5);
   });
 
