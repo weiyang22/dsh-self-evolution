@@ -158,7 +158,7 @@ async function smokeCheck(
   return sandbox.withSandbox(async (dir) => {
     if (input.kind === "code") {
       const ext = path.extname(input.target).toLowerCase();
-      if (/^\.[cm]?ts$|^tsx$/.test(ext)) {
+      if (/^\.(?:[cm]?ts|tsx)$/.test(ext)) {
         const fileName = "candidate.ts";
         await sandbox.writeCandidate(dir, fileName, input.payload);
         const result = await sandbox.typecheckCandidate(dir, fileName);
@@ -173,7 +173,7 @@ async function smokeCheck(
         return { passed: true, reason: "TS strip + node --check passed" };
       }
 
-      if (/^\.[cm]?js$|^jsx$/.test(ext) || ext === "") {
+      if (/^\.(?:[cm]?js|jsx)$/.test(ext) || ext === "") {
         const fileName = "candidate.js";
         await sandbox.writeCandidate(dir, fileName, input.payload);
         const result = await sandbox.syntaxCheck(dir, fileName);

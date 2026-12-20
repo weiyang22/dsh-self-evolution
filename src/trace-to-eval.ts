@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { isTrivialUserSeed } from "./recall-seed.js";
+import { workspaceExperimentIdFromPath } from "./scope.js";
 import type { EvalTask } from "./g2-provider.js";
 
 export interface TraceExtractOptions {
@@ -19,8 +20,7 @@ interface RawTraceLine {
 }
 
 function experimentIdFromCwd(cwd: string): string {
-  const digest = createHash("sha256").update(cwd).digest("hex").slice(0, 24);
-  return `workspace:${digest}`;
+  return workspaceExperimentIdFromPath(cwd);
 }
 
 function extractUserText(line: RawTraceLine): string {

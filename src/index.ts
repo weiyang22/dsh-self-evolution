@@ -947,34 +947,43 @@ export function apply(
       const controller = new AbortController();
       reflectionControllers.add(controller);
       let reflectionInputTokens = 0;
+      let budgetGate: Awaited<ReturnType<typeof guardAutonomousLlmCall>> | undefined;
       const operation = (async (): Promise<boolean> => {
-        const budgetGate = await guardAutonomousLlmCall(persistentBudgetGuard, "reflector", 0.002);
-        if (!budgetGate.check.allowed) {
-          ctx.logger.warn(
-            `[self-evolution] reflection skipped: ${budgetGate.check.reason ?? "daily LLM budget exhausted"}`,
-          );
-          return false;
-        }
         try {
           const didReflect = await reflector.onTurn({
             subagents,
             parent: agent,
             signal: controller.signal,
             experimentId: workspaceExperimentId(agent),
+            beforeSpawn: async () => {
+              const gate = await guardAutonomousLlmCall(persistentBudgetGuard, "reflector", 0.002);
+              if (!gate.check.allowed) {
+                ctx.logger.warn(
+                  `[self-evolution] reflection skipped: ${gate.check.reason ?? "daily LLM budget exhausted"}`,
+                );
+                return false;
+              }
+              budgetGate = gate;
+              return true;
+            },
             transcript: () => {
               const transcript = recentTranscript(session, config.reflectEvery);
               reflectionInputTokens = estimateTextTokens(transcript);
               return transcript;
             },
           });
-          if (didReflect) {
-            await budgetGate.commitUsage({ inputTokens: reflectionInputTokens, outputTokens: 1024 });
-          } else {
-            await budgetGate.release();
+          if (budgetGate) {
+            if (didReflect) {
+              await budgetGate.commitUsage({ inputTokens: reflectionInputTokens, outputTokens: 1024 });
+            } else {
+              await budgetGate.release();
+            }
           }
           return didReflect;
         } catch (err) {
-          await budgetGate.release();
+          if (budgetGate) {
+            await budgetGate.release();
+          }
           throw err;
         }
       })();
@@ -1251,28 +1260,60 @@ function enqueueG2Eval(
         if (status !== "pending-eval") {
           const updated = await store.getSkill(skillId);
           if (updated) recall.addSkill(updated);
-          // R15 + R17：仅在 G2 verified 后才原子落盘托管 SKILL.md（附带归属清单）
-          if (status === "verified" && updated && skillsRoot) {
-            try {
-              const md = updated.content.trimStart().startsWith("---")
-                ? updated.content
-                : renderSkillMarkdown({
-                    name: updated.name,
-                    description: updated.description,
-                    content: updated.content,
-                    invocation: updated.invocation,
-                    sourceFactIds: updated.sourceFactIds,
-                    evidenceRefs: updated.evidenceRefs,
-                  });
-              const file = await writeSkillMarkdown(skillsRoot, updated.name, md, {
-                skillId: updated.skillId,
-                experimentId: updated.experimentId,
-              });
-              ctx.logger.info(`[self-evolution] persisted verified skill ${updated.name} → ${file.path}`);
-            } catch (err) {
-              ctx.logger.warn(
-                `[self-evolution] SKILL.md write skipped/failed (runtime-only): ${(err as Error).message}`,
-              );
+          // R15 + R17：仅在 G2 verified 后才同步运行时 ctx.skills 注册并原子落盘托管 SKILL.md（附带归属清单）
+          if (status === "verified" && updated) {
+            const skillsSeam = ctx.get("skills") as
+              | {
+                  register(registration: {
+                    name: string;
+                    description: string;
+                    content: string;
+                    invocation?: { modelInvocable: boolean; userInvocable: boolean };
+                  }): () => void;
+                }
+              | undefined;
+            if (skillsSeam) {
+              try {
+                await skillRegistry.retire(updated.skillId, updated.name);
+                const dispose = skillsSeam.register({
+                  name: updated.name,
+                  description: updated.description,
+                  content: updated.content,
+                  invocation: updated.invocation ?? { modelInvocable: true, userInvocable: false },
+                });
+                skillRegistry.track(updated.skillId, {
+                  name: updated.name,
+                  ...(updated.experimentId ? { experimentId: updated.experimentId } : {}),
+                  ...(typeof dispose === "function" ? { dispose } : {}),
+                });
+              } catch (err) {
+                ctx.logger.warn(
+                  `[self-evolution] runtime skill re-register failed for ${updated.name}: ${(err as Error).message}`,
+                );
+              }
+            }
+            if (skillsRoot) {
+              try {
+                const md = updated.content.trimStart().startsWith("---")
+                  ? updated.content
+                  : renderSkillMarkdown({
+                      name: updated.name,
+                      description: updated.description,
+                      content: updated.content,
+                      invocation: updated.invocation,
+                      sourceFactIds: updated.sourceFactIds,
+                      evidenceRefs: updated.evidenceRefs,
+                    });
+                const file = await writeSkillMarkdown(skillsRoot, updated.name, md, {
+                  skillId: updated.skillId,
+                  experimentId: updated.experimentId,
+                });
+                ctx.logger.info(`[self-evolution] persisted verified skill ${updated.name} → ${file.path}`);
+              } catch (err) {
+                ctx.logger.warn(
+                  `[self-evolution] SKILL.md write skipped/failed (runtime-only): ${(err as Error).message}`,
+                );
+              }
             }
           }
         }

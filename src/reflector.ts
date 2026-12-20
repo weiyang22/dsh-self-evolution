@@ -62,6 +62,11 @@ export interface ReflectionTurn {
    * transcript 字符串，9/10 轮被丢弃）。
    */
   transcript?: string | (() => string);
+  /**
+   * 惰性预算/准入门禁：仅在达到 turnInterval 且即将拉起反思子代理前调用，
+   * 避免非反思轮次产生多余的磁盘锁与预算账本 I/O。返回 false 时跳过本次反思。
+   */
+  beforeSpawn?: () => Promise<boolean>;
 }
 
 export class Reflector {
@@ -93,6 +98,9 @@ export class Reflector {
     if (!this.shouldReflect(this.turnsSinceReflection)) return false;
     this.turnsSinceReflection = 0;
     if (turn.subagents && turn.parent && turn.signal) {
+      if (turn.beforeSpawn && !(await turn.beforeSpawn())) {
+        return false;
+      }
       // v0.4.2 · DSH 0.2.2-rc.5：`subagents.start(provider, spec)` 已被
       // `startActivation(spec)` 取代（spec.provider 携带 backend，返回
       // activation：{ result, dispose }，语义与旧 run 一致）。

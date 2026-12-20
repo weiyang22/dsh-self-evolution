@@ -210,7 +210,7 @@ export async function withFileLock<T>(
   } finally {
     clearInterval(heartbeat);
     const cur = await readLockOwner(lockPath);
-    if (!cur || cur.token === myToken) {
+    if (cur?.token === myToken) {
       await unlink(lockPath).catch(() => undefined);
     }
   }
