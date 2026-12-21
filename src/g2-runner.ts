@@ -1,7 +1,7 @@
 /**
  * G2 async eval runner — v2.6.0（R18：绑定不可变 contentHash 防止旧评测误标新内容）。
  */
-import type { EvolutionStore } from "./store.js";
+import type { IEvolutionStore } from "./store-interface.js";
 import { decideVerdict, type EvalResult } from "./g2-eval.js";
 
 export interface G2RunnerConfig {
@@ -23,7 +23,7 @@ export class StaleSkillVersionError extends Error {
  * 若评测期间 skill 内容已被更新，则丢弃过时判分结果并保持 pending-eval。
  */
 export async function runSkillEval(
-  store: EvolutionStore,
+  store: Pick<IEvolutionStore, "getSkill" | "updateSkillEvalStatus">,
   skillId: string,
   provider?: G2RunnerConfig["evalResultsProvider"],
 ): Promise<"pending-eval" | "verified" | "tombstoned"> {

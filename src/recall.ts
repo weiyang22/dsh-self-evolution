@@ -427,7 +427,28 @@ export async function syncRecallWithStore(
   return true;
 }
 
-function truncate(s: string, n: number): string {
+/**
+ * v2.7.1 · 全量重建 Recall 索引并同步版本号（统一 `src/index.ts` 与 `src/tools.ts` 的重复实现）。
+ */
+export async function reindexRecall(
+  recall: Recall,
+  store: {
+    getRevision?: () => Promise<string>;
+    listFacts: (options: { limit: number }) => Promise<EvolutionFact[]>;
+    listSkills: (options: { limit: number }) => Promise<EvolutionSkill[]>;
+  },
+): Promise<void> {
+  const [facts, skills] = await Promise.all([
+    store.listFacts({ limit: 0 }),
+    store.listSkills({ limit: 0 }),
+  ]);
+  recall.index(facts, skills);
+  if (typeof store.getRevision === "function") {
+    recall.setSyncedRevision(await store.getRevision());
+  }
+}
+
+export function truncate(s: string, n: number): string {
   if (s.length <= n) return s;
   return s.slice(0, n - 1) + "…";
 }

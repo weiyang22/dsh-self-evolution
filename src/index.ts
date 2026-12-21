@@ -20,7 +20,7 @@ import type { Session, SessionEvent } from "@deepseek-ai/dsh-session";
 import { commandHelpText, dispatchCommand, type CommandDeps } from "./commands.js";
 import { buildMemorySection, type InjectConfig } from "./inject.js";
 import { renderSkillMarkdown, Promoter } from "./promoter.js";
-import { Recall, syncRecallWithStore, tokenize } from "./recall.js";
+import { Recall, reindexRecall, syncRecallWithStore, tokenize } from "./recall.js";
 import { recentContextSeed } from "./recall-seed.js";
 import { Reflector } from "./reflector.js";
 import { StalenessIndex, skillStalenessStatus } from "./staleness.js";
@@ -32,21 +32,12 @@ import {
   EvolutionFileBackend,
   type FileBackendConfig,
 } from "./telemetry-backend.js";
-import { runSkillEval } from "./g2-runner.js";
 import { defaultUserSkillsRoot, writeSkillMarkdown } from "./skill-files.js";
 import { SkillRegistry } from "./skill-registry.js";
-import {
-  buildProbeTasks,
-  dedupeTasks,
-  evaluateSkillAgainstTasks,
-  evaluateSkillWithJudge,
-  interleaveTasks,
-  loadScopedEvalTasks,
-  type EvalTask,
-} from "./g2-provider.js";
+import { loadScopedEvalTasks, type EvalTask } from "./g2-provider.js";
+import { G2EvalQueue, makeBudgetedJudge } from "./g2-queue.js";
 import {
   JudgeScoreCache,
-  judgeSkillUsefulnessWithUsage,
   type JudgeSeam,
   type SubagentTokenUsage,
 } from "./g2-llm-judge.js";
@@ -55,7 +46,7 @@ import { ingestWorkspaceOutcomes, selectCreditedSkills } from "./outcomes.js";
 import { OpenAICompatibleEmbedder, type Embedder } from "./embedder.js";
 import { VectorIndex } from "./vector-index.js";
 import { SqliteStore } from "./sqlite-store.js";
-import { selectDueForReeval, type EvalResult } from "./g2-eval.js";
+import { selectDueForReeval } from "./g2-eval.js";
 import { registerTools } from "./tools.js";
 import { DOMAIN_VERSION } from "./types.js";
 import { RSILoop, type AfterApplyMeta } from "./rsi/loop.js";
@@ -67,9 +58,6 @@ import { PersistentBudgetGuard, estimateTextTokens } from "./rsi/budget-ledger.j
 import { guardAutonomousLlmCall } from "./v250-wiring.js";
 
 export const name = "self-evolution";
-
-const g2Controllers = new Set<AbortController>();
-const g2Operations = new Set<Promise<unknown>>();
 const DISPOSE_DRAIN_GRACE_MS = 5_000;
 
 export const inject = [
@@ -218,37 +206,7 @@ export const EVOLUTION_USAGE_GUIDANCE = [
   "A line ending `[STALE: evidence changed|missing]` means the cited file changed after the fact was recorded — re-read the file before relying on it, and correct the fact with evolution_record + supersedes_fact_id.",
 ].join("\n");
 
-/** R03 + v2.7.0：包装单次判分模型调用，支持 LRU 缓存命中免扣费、逐次原子预留与真实 token usage 结算。 */
-function makeBudgetedJudge(
-  seam: JudgeSeam,
-  budgetGuard: PersistentBudgetGuard,
-  source: "g2-judge" | "rsi-evaluator",
-  cache?: JudgeScoreCache,
-): (query: string, guidance: string) => Promise<number | null> {
-  return async (query: string, guidance: string): Promise<number | null> => {
-    if (cache) {
-      const cached = cache.get(query, guidance);
-      if (cached !== undefined) return cached;
-    }
-    const inTokens = estimateTextTokens(query) + estimateTextTokens(guidance.slice(0, 2000)) + 96;
-    const estCost = Math.max(0.0001, budgetGuard.estimateCostUsd(inTokens, 16));
-    const gate = await guardAutonomousLlmCall(budgetGuard, source, estCost);
-    if (!gate.check.allowed) {
-      return null;
-    }
-    try {
-      const { score, usage } = await judgeSkillUsefulnessWithUsage(seam, query, guidance);
-      await gate.commitUsage(
-        usage ?? { inputTokens: inTokens, outputTokens: 16 },
-      );
-      if (score !== null && cache) cache.set(query, guidance, score);
-      return score;
-    } catch (err) {
-      await gate.commitUsage({ inputTokens: inTokens, outputTokens: 0 });
-      throw err;
-    }
-  };
-}
+
 
 export function apply(
   ctx: Context,
@@ -333,11 +291,23 @@ export function apply(
   vectorIndex.setEmbedder(embedder);
   const vectorsDir = path.join(config.storageRoot, "vectors");
   const vectorTopBySession = new Map<string, { seed: string; boost: Map<string, number> }>();
+  const g2Queue = new G2EvalQueue({
+    ctx,
+    store,
+    recall,
+    skillRegistry,
+    skillsRoot,
+    storageRoot: config.storageRoot,
+    defaultExperimentId: config.defaultExperimentId,
+    budgetGuard: persistentBudgetGuard,
+    judgeScoreCache,
+    vectorIndex,
+  });
 
   // ─── L1 · storage + recall + injection ───────────────────────────
   const bootPromise: Promise<void> = store.init();
   void bootPromise
-    .then(() => reindex(recall, store))
+    .then(() => reindexRecall(recall, store))
     .then(async () => {
       await vectorIndex.load(vectorsDir);
       if (embedder) {
@@ -640,21 +610,10 @@ export function apply(
           updated = skills.find((s) => s.name === skillName) ?? null;
         }
         if (!updated) return;
-        await reindex(recall, store);
+        await reindexRecall(recall, store);
         await stalenessIndex.refreshFromStore(store);
         if ((updated.evalStatus ?? "verified") === "pending-eval") {
-          enqueueG2Eval(
-            ctx,
-            store,
-            recall,
-            skillRegistry,
-            skillsRoot,
-            updated.skillId,
-            config,
-            persistentBudgetGuard,
-            agent,
-            vectorIndex,
-          );
+          g2Queue.enqueue(updated.skillId, agent);
         }
       },
     });
@@ -676,19 +635,7 @@ export function apply(
       skillFilesRoot: skillsRoot,
       promoterDraft: (facts) => promoter.draftStrategyTemplate(facts),
       skillRegistry,
-      enqueueG2Eval: (skillId, agent) =>
-        enqueueG2Eval(
-          ctx,
-          store,
-          recall,
-          skillRegistry,
-          skillsRoot,
-          skillId,
-          config,
-          persistentBudgetGuard,
-          agent,
-          vectorIndex,
-        ),
+      enqueueG2Eval: (skillId, agent) => g2Queue.enqueue(skillId, agent),
       ...(rsiLoop ? { rsiLoop, sandbox: rsiSandbox } : {}),
     },
   );
@@ -866,18 +813,7 @@ export function apply(
                 `periodic re-eval (interval ${config.reevalIntervalDays}d)`,
               );
               recall.addSkill(reopened);
-              enqueueG2Eval(
-                ctx,
-                store,
-                recall,
-                skillRegistry,
-                skillsRoot,
-                s.skillId,
-                config,
-                persistentBudgetGuard,
-                agent,
-                vectorIndex,
-              );
+              g2Queue.enqueue(s.skillId, agent);
             }
             if (due.length > 0) {
               ctx.logger.info(
@@ -1028,12 +964,18 @@ export function apply(
 
   ctx.effect(function* () {
     yield async () => {
-      rsiController.abort(new Error("self-evolution plugin disposed"));
-      for (const controller of [...reflectionControllers, ...g2Controllers]) {
-        controller.abort(new Error("self-evolution plugin disposed"));
+      const disposeReason = new Error("self-evolution plugin disposed");
+      rsiController.abort(disposeReason);
+      g2Queue.abortAll(disposeReason);
+      for (const controller of [...reflectionControllers]) {
+        controller.abort(disposeReason);
       }
       await Promise.race([
-        Promise.allSettled([...reflectionOperations, ...turnEndOperations, ...g2Operations]),
+        Promise.allSettled([
+          ...reflectionOperations,
+          ...turnEndOperations,
+          ...g2Queue.pendingOperations(),
+        ]),
         new Promise<void>((resolve) => {
           const timer = setTimeout(resolve, DISPOSE_DRAIN_GRACE_MS);
           (timer as { unref?: () => void }).unref?.();
@@ -1111,16 +1053,7 @@ function recentAssistantText(session: Session, turns: number): string {
     .slice(-12_000);
 }
 
-async function reindex(recall: Recall, store: EvolutionStore): Promise<void> {
-  const [facts, skills] = await Promise.all([
-    store.listFacts({ limit: 0 }),
-    store.listSkills({ limit: 0 }),
-  ]);
-  recall.index(facts, skills);
-  if (typeof store.getRevision === "function") {
-    recall.setSyncedRevision(await store.getRevision());
-  }
-}
+
 
 const EMBED_CONCURRENCY = 4;
 
@@ -1204,159 +1137,7 @@ async function reconcileTombstonedSkillFiles(
   }
 }
 
-function enqueueG2Eval(
-  ctx: Context,
-  store: EvolutionStore,
-  recall: Recall,
-  skillRegistry: SkillRegistry,
-  skillsRoot: string,
-  skillId: string,
-  config: SelfEvolutionConfig,
-  budgetGuard: PersistentBudgetGuard,
-  agent?: Agent,
-  vectorIndex?: VectorIndex,
-): void {
-  setImmediate(() => {
-    const op = (async () => {
-      const skill = await store.getSkill(skillId);
-      if (!skill) return;
-      const controller = new AbortController();
-      g2Controllers.add(controller);
-      let provider: ((sid: string) => Promise<EvalResult[]>) | undefined;
-      const subagents = ctx.get("subagents") as JudgeSeam["subagents"] | undefined;
-      const judge =
-        subagents && agent
-          ? makeBudgetedJudge(
-              { subagents, parent: agent, signal: controller.signal },
-              budgetGuard,
-              "g2-judge",
-            )
-          : undefined;
-      try {
-        if (skill.sourceFactIds.length > 0) {
-          const scopeId = skill.experimentId ?? config.defaultExperimentId;
-          // R16 根治：仅默认工作区允许回退全局元题，非默认工作区不混入全局题
-          const scopedTasks = await loadScopedEvalTasks(config.storageRoot, scopeId, {
-            allowGlobalFallback: scopeId === config.defaultExperimentId,
-          });
-          provider = async (sid) => {
-            const [facts, skillsAll] = await Promise.all([
-              store.listFacts({ limit: 0, experimentId: scopeId }),
-              store.listSkills({ limit: 0, experimentId: scopeId }),
-            ]);
-            const target = skillsAll.find((s) => s.skillId === sid);
-            if (!target) return [];
-            const probes = buildProbeTasks(
-              target,
-              facts.filter((f) => target.sourceFactIds.includes(f.factId)),
-            );
-            const tasks = dedupeTasks(interleaveTasks(probes, scopedTasks));
-            const makeIndex = (include: boolean) => {
-              const r = new Recall();
-              const set = include ? skillsAll : skillsAll.filter((s) => s.skillId !== sid);
-              r.index(facts, set);
-              return r;
-            };
-            if (judge) {
-              const llmResults = await evaluateSkillWithJudge(target, tasks, makeIndex, judge);
-              if (llmResults) return llmResults;
-            }
-            return evaluateSkillAgainstTasks(target, tasks, makeIndex);
-          };
-        }
-      } catch (err) {
-        ctx.logger.warn(`[self-evolution] G2 eval skipped for ${skillId}: ${(err as Error).message}`);
-      }
 
-      try {
-        const status = await runSkillEval(store, skillId, provider);
-        if (status !== "pending-eval") {
-          ctx.logger.info(`[self-evolution] G2 eval: ${skillId} → ${status}`);
-        }
-        if (status === "tombstoned") {
-          vectorIndex?.remove(skillId);
-          const retired = await skillRegistry.retire(
-            skillId,
-            skill.name,
-            skillsRoot,
-            skill.experimentId,
-          );
-          if (retired) {
-            ctx.logger.info(`[self-evolution] retired tombstoned skill ${skill.name} (runtime + managed disk)`);
-          }
-        }
-        if (status !== "pending-eval") {
-          const updated = await store.getSkill(skillId);
-          if (updated) recall.addSkill(updated);
-          // R15 + R17：仅在 G2 verified 后才同步运行时 ctx.skills 注册并原子落盘托管 SKILL.md（附带归属清单）
-          if (status === "verified" && updated) {
-            const skillsSeam = ctx.get("skills") as
-              | {
-                  register(registration: {
-                    name: string;
-                    description: string;
-                    content: string;
-                    invocation?: { modelInvocable: boolean; userInvocable: boolean };
-                  }): () => void;
-                }
-              | undefined;
-            if (skillsSeam) {
-              try {
-                await skillRegistry.retire(updated.skillId, updated.name);
-                const dispose = skillsSeam.register({
-                  name: updated.name,
-                  description: updated.description,
-                  content: updated.content,
-                  invocation: updated.invocation ?? { modelInvocable: true, userInvocable: false },
-                });
-                skillRegistry.track(updated.skillId, {
-                  name: updated.name,
-                  ...(updated.experimentId ? { experimentId: updated.experimentId } : {}),
-                  ...(typeof dispose === "function" ? { dispose } : {}),
-                });
-              } catch (err) {
-                ctx.logger.warn(
-                  `[self-evolution] runtime skill re-register failed for ${updated.name}: ${(err as Error).message}`,
-                );
-              }
-            }
-            if (skillsRoot) {
-              try {
-                const md = updated.content.trimStart().startsWith("---")
-                  ? updated.content
-                  : renderSkillMarkdown({
-                      name: updated.name,
-                      description: updated.description,
-                      content: updated.content,
-                      invocation: updated.invocation,
-                      sourceFactIds: updated.sourceFactIds,
-                      evidenceRefs: updated.evidenceRefs,
-                    });
-                const file = await writeSkillMarkdown(skillsRoot, updated.name, md, {
-                  skillId: updated.skillId,
-                  experimentId: updated.experimentId,
-                });
-                ctx.logger.info(`[self-evolution] persisted verified skill ${updated.name} → ${file.path}`);
-              } catch (err) {
-                ctx.logger.warn(
-                  `[self-evolution] SKILL.md write skipped/failed (runtime-only): ${(err as Error).message}`,
-                );
-              }
-            }
-          }
-        }
-      } catch (err) {
-        ctx.logger.warn(`[self-evolution] G2 eval failed for ${skillId}: ${(err as Error).message}`);
-      } finally {
-        g2Controllers.delete(controller);
-      }
-    })().catch((err: unknown) => {
-      ctx.logger.warn(`[self-evolution] G2 eval failed for ${skillId}: ${(err as Error).message}`);
-    });
-    g2Operations.add(op);
-    void op.finally(() => g2Operations.delete(op));
-  });
-}
 
 export { DOMAIN_VERSION };
 export { EvolutionStore } from "./store.js";

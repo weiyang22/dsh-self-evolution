@@ -9,8 +9,7 @@ import type { Agent } from "@deepseek-ai/dsh-agent";
 
 import type { EvolutionStore } from "./store.js";
 import type { EvolutionFact, EvolutionSkill } from "./types.js";
-import type { Recall } from "./recall.js";
-import { syncRecallWithStore, tokenize } from "./recall.js";
+import { reindexRecall, syncRecallWithStore, tokenize, type Recall } from "./recall.js";
 import type { VectorIndex } from "./vector-index.js";
 import type { StalenessIndex } from "./staleness.js";
 import type { SelfModifyGate } from "./selfmodify.js";
@@ -48,11 +47,9 @@ async function refreshAfterWrite(
           change.fact.factId,
           `${change.fact.subject} ${change.fact.statement}`,
           change.fact.contentHash,
+          change.fact.experimentId,
         )
-        .then(() => {
-          if (deps.vectorsDir) return deps.vectorIndex!.persist(deps.vectorsDir);
-          return undefined;
-        })
+        .then(() => (deps.vectorsDir ? deps.vectorIndex!.persist(deps.vectorsDir) : undefined))
         .catch((err: unknown) => {
           // eslint-disable-next-line no-console
           console.warn(
@@ -71,11 +68,9 @@ async function refreshAfterWrite(
           change.skill.skillId,
           `${change.skill.name} ${change.skill.description} ${change.skill.content}`,
           change.skill.contentHash,
+          change.skill.experimentId,
         )
-        .then(() => {
-          if (deps.vectorsDir) return deps.vectorIndex!.persist(deps.vectorsDir);
-          return undefined;
-        })
+        .then(() => (deps.vectorsDir ? deps.vectorIndex!.persist(deps.vectorsDir) : undefined))
         .catch((err: unknown) => {
           // eslint-disable-next-line no-console
           console.warn(
@@ -84,7 +79,7 @@ async function refreshAfterWrite(
         });
     }
   } else {
-    await reindex(deps.recall, deps.store);
+    await reindexRecall(deps.recall, deps.store);
     if (deps.staleness) {
       await deps.staleness.refreshFromStore(deps.store);
     }
@@ -903,13 +898,4 @@ export function registerTools(
   };
 }
 
-async function reindex(recall: Recall, store: EvolutionStore): Promise<void> {
-  const [facts, skills] = await Promise.all([
-    store.listFacts({ limit: 0 }),
-    store.listSkills({ limit: 0 }),
-  ]);
-  recall.index(facts, skills);
-  if (typeof store.getRevision === "function") {
-    recall.setSyncedRevision(await store.getRevision());
-  }
-}
+

@@ -61,19 +61,6 @@ export async function findSymbolRange(
 
 // ─── TypeScript AST ────────────────────────────────────────────────────
 
-interface TsNode {
-  kind: number;
-  name?: { getText(sf: unknown): string };
-  getStart(sf?: unknown): number;
-  getEnd(): number;
-  declarations?: TsNode[];
-  declarationList?: { declarations?: TsNode[] };
-  members?: TsNode[];
-  statement?: TsNode;
-  expression?: TsNode;
-  modifiers?: Array<{ getText(sf?: unknown): string }>;
-}
-
 async function findViaTypeScriptAst(text: string, symbol: string): Promise<SymbolRange | null> {
   let ts: typeof import("typescript");
   try {
@@ -90,14 +77,14 @@ async function findViaTypeScriptAst(text: string, symbol: string): Promise<Symbo
   const lineOf = (pos: number): number =>
     sf.getLineAndCharacterOfPosition(pos).line + 1;
 
-  const rangeOf = (node: TsNode, kind: string): SymbolRange => ({
+  const rangeOf = (node: import("typescript").Node, kind: string): SymbolRange => ({
     startLine: lineOf(node.getStart(sf)),
     endLine: lineOf(node.getEnd()),
     kind,
     via: "ast",
   });
 
-  const kindOf = (node: TsNode): string | null => {
+  const kindOf = (node: import("typescript").Node): string | null => {
     switch (node.kind) {
       case ts.SyntaxKind.FunctionDeclaration:
         return "function";
@@ -121,9 +108,12 @@ async function findViaTypeScriptAst(text: string, symbol: string): Promise<Symbo
   };
 
   let found: SymbolRange | null = null;
-  const visit = (node: TsNode): void => {
+  const visit = (node: import("typescript").Node): void => {
     if (found) return;
-    const declaredName = node.name?.getText(sf);
+    const named = node as import("typescript").Node & {
+      name?: import("typescript").PropertyName | import("typescript").Identifier;
+    };
+    const declaredName = named.name?.getText(sf);
     if (declaredName === symbol) {
       const kind = kindOf(node);
       if (kind) {
@@ -132,24 +122,19 @@ async function findViaTypeScriptAst(text: string, symbol: string): Promise<Symbo
       }
     }
     // const a = ..., const b = ...：名字在 declarationList 里。
-    if (node.kind === ts.SyntaxKind.VariableStatement && node.declarationList?.declarations) {
+    if (ts.isVariableStatement(node)) {
       for (const decl of node.declarationList.declarations) {
-        if (decl.name?.getText(sf) === symbol) {
+        if (decl.name.getText(sf) === symbol) {
           found = rangeOf(node, "const");
           return;
         }
       }
     }
-    const children: TsNode[] = [];
-    // 遍历用 ts.forEachChild 以覆盖所有节点类型。
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    (ts as any).forEachChild(node, (child: TsNode) => {
-      children.push(child);
+    ts.forEachChild(node, (child) => {
+      if (!found) visit(child);
     });
-    for (const child of children) visit(child);
   };
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  (ts as any).forEachChild(sf, (child: TsNode) => {
+  ts.forEachChild(sf, (child) => {
     if (!found) visit(child);
   });
   return found;

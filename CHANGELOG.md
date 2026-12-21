@@ -2,6 +2,28 @@
 
 本项目的所有重要变更记录在此文件中。
 
+## 2.7.1 (2026-12-20) · Clean Code 深度重构与仓库瘦身
+
+### 存储层去重（DRY）
+- 新增 `src/store-records.ts`，将 `EvolutionStore` 与 `SqliteStore` 共享的记录构造、输入校验、ID 安全检查、不可变 `contentHash` 口径及审计事件组装收敛到单一真源。
+- `src/store.ts`（1466 行 → ~630 行）与 `src/sqlite-store.ts`（1331 行 → ~590 行）均改为纯持久化适配器，净消减约 1087 行重复样板代码；`SqliteStore` 全面统一 `prepareCached()` 语句缓存。
+
+### 入口解耦与公共工具收敛
+- 新增 `src/g2-queue.ts`（实例级 `G2EvalQueue` + `makeBudgetedJudge`），从 `src/index.ts` 抽离 G2 后台评测队列与发布逻辑，消除原模块级全局可变状态 `g2Controllers` / `g2Operations`，并补齐 G2 判分器复用 `JudgeScoreCache`。
+- 收敛重复工具函数：`utcDayKey`（`src/cost.ts` → `src/rsi/budget-ledger.ts`）、`truncate`（`src/recall.ts` → `src/inject.ts`）、`reindexRecall`（`src/recall.ts` → `src/index.ts` / `src/tools.ts`）；顺带补齐 `src/tools.ts` 写后增量向量化透传 `experimentId`。
+- 消除 `src/symbols.ts` 中 `src/` 目录下仅有的 2 处 `as any` 强转；`src/g2-runner.ts` 切换为接收 `IEvolutionStore` 最小接口。
+
+### 死代码清理与根目录整理
+- 删除零引用冗余文件 `src/rsi/scoped-state-store.ts`。
+- 将根目录零散的历史审查记录、分版本变更日志与旧补丁无损归档至 `docs/archive/`，统一维护根目录 `CHANGELOG.md`。
+
+## 2.7.0 (2026-12-20) · 评测去偏、作用域二进制向量、MCP 全闭环与非平稳搜索
+
+- **评测与判分可信度**：`judgePairwiseSkillUsefulness()` 位置互换去偏、`JudgeScoreCache` LRU 缓存、`decideVerdict({ minEffectSize })` 效应量容差，以及 L1 ESM（`.mjs`）与 JSX（`tsc --noEmit --jsx=preserve`）冒烟加固。
+- **作用域向量检索与跨宿主 MCP**：`VectorIndex` 支持 `experimentId` 隔离与 `vectors.f32.bin` + `vectors.json` v2 紧凑二进制持久化（兼容 v1 加载）；MCP 新增 revision 感知 BM25 缓存、陈旧度标注、`evolution_metrics` 实时预算账本、`evolution_audit` 及 `--writable` 门禁下的 `evolution_forget` / `evolution_promote`。
+- **非平稳搜索与真实 Token 结算**：`ucb1Update` 支持指数折扣因子，新增 `(targetKind, failureClass)` Contextual Bandit；`extractSubagentTokenUsage()` 贯通判分与反思预算结算。
+- **架构与 CI 基建**：新增 `src/store-interface.ts`（`IEvolutionStore`）、`SqliteStore.listSkillsByStatus()` SQL 下推、`.github/workflows/ci.yml`（Ubuntu + macOS, Node 22）及 `tests/v270-release.test.ts`（历史细目已归档至 `docs/archive/CHANGELOG-v2.7.0.md`）。
+
 ## 2.6.0 (2026-12-20) · Astra 全量 30 项检视意见收敛
 
 依据 `dsh-self-evolution-v2.6.0-upgrade.zip` 升级包完成落地（逐项修复说明见

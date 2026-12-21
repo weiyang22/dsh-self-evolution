@@ -2,7 +2,7 @@
  * System-prompt injection — feeds evolution memory into the model context (v2.6.0 · 修复 R28).
  */
 import type { EvolutionSkill } from "./types.js";
-import type { Recall } from "./recall.js";
+import { truncate, type Recall } from "./recall.js";
 import type { StaleStatus, StalenessEntry } from "./staleness.js";
 
 export interface InjectConfig {
@@ -181,7 +181,4 @@ function staleLineMarker(status: StaleStatus | undefined): string {
   return "";
 }
 
-function truncate(s: string, n: number): string {
-  if (s.length <= n) return s;
-  return s.slice(0, n - 1) + "…";
-}
+

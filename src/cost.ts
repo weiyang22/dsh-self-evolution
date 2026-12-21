@@ -60,8 +60,9 @@ export const DEFAULT_DAILY_BUDGET: DailyBudgetConfig = {
   outputCostPerMTok: DEFAULT_PRICES.outputCostPerMTok,
 };
 
-function utcDayKey(ms: number): string {
-  return new Date(ms).toISOString().slice(0, 10);
+export function utcDayKey(now: Date | number = new Date()): string {
+  const date = typeof now === "number" ? new Date(now) : now;
+  return date.toISOString().slice(0, 10);
 }
 
 export class DailyBudgetGuard {

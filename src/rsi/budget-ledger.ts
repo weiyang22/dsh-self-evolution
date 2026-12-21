@@ -69,9 +69,8 @@ export function estimateTextTokens(text: string): number {
   return Math.ceil(cjkCount / 1.5 + otherCount / 4);
 }
 
-export function utcDayKey(now: Date = new Date()): string {
-  return now.toISOString().slice(0, 10);
-}
+import { utcDayKey } from "../cost.js";
+export { utcDayKey };
 
 function emptyDay(utcDate: string): DailyLedgerDay {
   return {

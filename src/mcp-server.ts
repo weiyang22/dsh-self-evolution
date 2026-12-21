@@ -563,7 +563,7 @@ export async function runEvolutionMcpServer(options: McpServerOptions): Promise<
   await withFreshMcpStore({ storageRoot, backend, requireAudit: false }, async () => undefined);
 
   const server = new McpServer(
-    { name: "dsh-self-evolution", version: "2.7.0" },
+    { name: "dsh-self-evolution", version: "2.7.1" },
     {
       capabilities: { tools: { listChanged: true } },
       instructions: buildMcpNaturalLanguageInstructions(writable && Boolean(resolvedCwd)),
